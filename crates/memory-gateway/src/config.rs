@@ -1,0 +1,175 @@
+//! Configuration surface for `memory-gateway` (dual human `:8443` and sandbox `:8444` listeners).
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+
+use crate::errors::GatewayError;
+
+/// Default human/admin listener address (`:8443`).
+pub const DEFAULT_HUMAN_BIND_ADDR: &str = "0.0.0.0:8443";
+
+/// Default sandbox `/mcp`-only listener address (`:8444`).
+pub const DEFAULT_SANDBOX_BIND_ADDR: &str = "0.0.0.0:8444";
+
+/// Default internal embedder service URL.
+pub const DEFAULT_EMBED_URL: &str = "http://memory-embed.memory.svc.cluster.local:8081";
+
+/// Default HTTP timeout in seconds when calling `memory-embed`.
+pub const DEFAULT_EMBED_TIMEOUT_SECS: u64 = 15;
+
+/// Default max HTTP request body size (`256 KiB`).
+pub const DEFAULT_MAX_BODY_BYTES: usize = 262_144;
+
+/// Runtime configuration for `memory-gateway`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GatewayConfig {
+    /// Human/admin bind address exposing `/mcp`, `/v2/*`, `/metrics`, and `/healthz`.
+    pub human_bind_addr: SocketAddr,
+    /// Sandbox bind address exposing ONLY `/mcp` and `/healthz`.
+    pub sandbox_bind_addr: SocketAddr,
+    /// PostgreSQL connection string (`sslmode=verify-full` in cluster mode).
+    pub database_url: String,
+    /// Base URL for `memory-embed` (`/v1/embeddings`).
+    pub embed_url: String,
+    /// Request timeout for embedding calls in seconds.
+    pub embed_timeout_secs: u64,
+    /// Maximum HTTP request body size in bytes.
+    pub max_body_bytes: usize,
+    /// Allowlisted SPIFFE URI SANs permitted to mint per-run tokens via `POST :8443/v2/tokens`.
+    pub spiffe_allowed_sans: Vec<String>,
+    /// Optional bootstrap admin bearer token (never logged; compared in constant time).
+    pub admin_bootstrap_token: Option<String>,
+    /// Server TLS certificate chain PEM path.
+    pub tls_cert_file: Option<PathBuf>,
+    /// Server TLS private key PEM path.
+    pub tls_key_file: Option<PathBuf>,
+    /// CA bundle PEM path used to verify SPIFFE runner mTLS client certificates on `:8443`.
+    pub spiffe_ca_file: Option<PathBuf>,
+    /// Explicitly permits plaintext HTTP ONLY on loopback addresses (`127.0.0.1` / `::1`) for tests.
+    pub insecure_loopback: bool,
+}
+
+impl GatewayConfig {
+    /// Validate TLS fail-closed invariants before binding sockets.
+    pub fn validate(&self) -> Result<(), GatewayError> {
+        let tls_configured = self.tls_cert_file.is_some() && self.tls_key_file.is_some();
+        if self.tls_cert_file.is_some() != self.tls_key_file.is_some() {
+            return Err(GatewayError::InvalidInput(
+                "TLS_CERT_FILE and TLS_KEY_FILE must both be set or both unset".to_owned(),
+            ));
+        }
+        if !tls_configured {
+            let both_loopback = self.human_bind_addr.ip().is_loopback()
+                && self.sandbox_bind_addr.ip().is_loopback();
+            if !(self.insecure_loopback && both_loopback) {
+                return Err(GatewayError::InvalidInput(
+                    "TLS_CERT_FILE/TLS_KEY_FILE required for non-loopback listeners (no plaintext fallback)"
+                        .to_owned(),
+                ));
+            }
+        }
+        if self.human_bind_addr == self.sandbox_bind_addr && self.human_bind_addr.port() != 0 {
+            return Err(GatewayError::InvalidInput(
+                "HUMAN_BIND_ADDR and SANDBOX_BIND_ADDR must be distinct ports".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Parse runtime settings from environment variables.
+    pub fn from_env() -> Result<Self, GatewayError> {
+        let human_raw =
+            std::env::var("HUMAN_BIND_ADDR").unwrap_or_else(|_| DEFAULT_HUMAN_BIND_ADDR.to_owned());
+        let sandbox_raw = std::env::var("SANDBOX_BIND_ADDR")
+            .unwrap_or_else(|_| DEFAULT_SANDBOX_BIND_ADDR.to_owned());
+        let human_bind_addr: SocketAddr = human_raw.parse().map_err(|_| {
+            GatewayError::InvalidInput(format!("invalid HUMAN_BIND_ADDR '{human_raw}'"))
+        })?;
+        let sandbox_bind_addr: SocketAddr = sandbox_raw.parse().map_err(|_| {
+            GatewayError::InvalidInput(format!("invalid SANDBOX_BIND_ADDR '{sandbox_raw}'"))
+        })?;
+
+        let database_url = std::env::var("DATABASE_URL")
+            .map_err(|_| GatewayError::InvalidInput("DATABASE_URL is required".to_owned()))?;
+        let embed_url = std::env::var("EMBED_URL").unwrap_or_else(|_| DEFAULT_EMBED_URL.to_owned());
+        let embed_timeout_secs = std::env::var("EMBED_TIMEOUT_SECS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(DEFAULT_EMBED_TIMEOUT_SECS);
+        let max_body_bytes = std::env::var("GATEWAY_MAX_BODY_BYTES")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(DEFAULT_MAX_BODY_BYTES);
+
+        let spiffe_allowed_sans = std::env::var("SPIFFE_ALLOWED_SANS")
+            .unwrap_or_default()
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect();
+
+        let admin_bootstrap_token =
+            read_optional_secret("MEMORY_ADMIN_TOKEN_FILE", "MEMORY_ADMIN_TOKEN")?;
+
+        let tls_cert_file = std::env::var("TLS_CERT_FILE")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from);
+        let tls_key_file = std::env::var("TLS_KEY_FILE")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from);
+        let spiffe_ca_file = std::env::var("SPIFFE_CA_FILE")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from);
+
+        let insecure_loopback = matches!(
+            std::env::var("MEMORY_INSECURE_LOOPBACK").as_deref(),
+            Ok("1" | "true" | "TRUE")
+        );
+
+        let cfg = Self {
+            human_bind_addr,
+            sandbox_bind_addr,
+            database_url,
+            embed_url,
+            embed_timeout_secs,
+            max_body_bytes,
+            spiffe_allowed_sans,
+            admin_bootstrap_token,
+            tls_cert_file,
+            tls_key_file,
+            spiffe_ca_file,
+            insecure_loopback,
+        };
+        cfg.validate()?;
+        Ok(cfg)
+    }
+}
+
+fn read_optional_secret(file_var: &str, env_var: &str) -> Result<Option<String>, GatewayError> {
+    if let Ok(path) = std::env::var(file_var)
+        && !path.trim().is_empty()
+    {
+        let content = std::fs::read_to_string(&path).map_err(|err| {
+            GatewayError::InvalidInput(format!("failed to read {file_var} '{path}': {err}"))
+        })?;
+        let trimmed = content.trim().to_owned();
+        if trimmed.is_empty() {
+            return Err(GatewayError::InvalidInput(format!(
+                "{file_var} '{path}' is empty"
+            )));
+        }
+        return Ok(Some(trimmed));
+    }
+    Ok(std::env::var(env_var)
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty()))
+}

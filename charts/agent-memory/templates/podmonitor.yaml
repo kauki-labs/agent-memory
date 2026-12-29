@@ -1,0 +1,25 @@
+{{- if .Values.podMonitor.enabled }}
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  name: memory-gateway
+  labels:
+    app.kubernetes.io/name: memory-gateway
+    {{- include "agent-memory.labels" . | nindent 4 }}
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: memory-gateway
+  podMetricsEndpoints:
+    - port: human
+      scheme: https
+      path: /metrics
+      interval: {{ .Values.podMonitor.interval }}
+      scrapeTimeout: {{ .Values.podMonitor.scrapeTimeout }}
+      tlsConfig:
+        ca:
+          secret:
+            name: {{ .Values.gateway.tlsSecretName }}
+            key: ca.crt
+        serverName: memory-gateway
+{{- end }}

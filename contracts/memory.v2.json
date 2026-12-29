@@ -1,0 +1,317 @@
+{
+  "port": "MemoryV2",
+  "version": "2.0.0",
+  "operations": {
+    "list-banks": {
+      "name": "list-banks",
+      "input": {
+        "type": "object",
+        "properties": {},
+        "required": [],
+        "additionalProperties": false
+      },
+      "output": {
+        "type": "object",
+        "properties": {
+          "principal": { "type": "string" },
+          "role": { "type": "string" },
+          "trust_stamp": {
+            "type": "string",
+            "enum": ["authoritative", "trusted", "inferred", "untrusted"]
+          },
+          "banks": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "bank": { "type": "string" },
+                "mode": { "type": "string", "enum": ["ro", "rw"] },
+                "tier": {
+                  "type": "string",
+                  "enum": ["authoritative", "curated", "working", "quarantined"]
+                }
+              },
+              "required": ["bank", "mode", "tier"],
+              "additionalProperties": false
+            }
+          }
+        },
+        "required": ["principal", "role", "trust_stamp", "banks"],
+        "additionalProperties": false
+      },
+      "requirements": {
+        "lifetime": "returns within the caller's step timeout"
+      },
+      "guarantees": [
+        "read-only",
+        "transport-bound-identity",
+        "grants-enforced",
+        "metrics-emitted",
+        "inspectable"
+      ],
+      "errors": ["invalid-input", "unauthenticated", "access-denied"],
+      "metrics": ["memory-ops", "memory-refusals"]
+    },
+    "recall": {
+      "name": "recall",
+      "input": {
+        "type": "object",
+        "properties": {
+          "run_id": { "type": "string" },
+          "key": { "type": "string" },
+          "query": { "type": "string" },
+          "banks": {
+            "type": "array",
+            "items": { "type": "string" }
+          },
+          "kinds": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "enum": ["doc_chunk", "fact", "decision", "lesson", "observation", "entity"]
+            }
+          },
+          "min_trust": {
+            "type": "string",
+            "enum": ["authoritative", "trusted", "inferred", "untrusted"]
+          },
+          "mode": {
+            "type": "string",
+            "enum": ["hybrid", "lexical", "semantic"]
+          },
+          "expand_hops": { "type": "integer", "minimum": 0 },
+          "include_expired": { "type": "boolean" },
+          "include_superseded": { "type": "boolean" },
+          "limit": { "type": "integer", "minimum": 1 }
+        },
+        "required": [],
+        "additionalProperties": false
+      },
+      "output": {
+        "type": "object",
+        "properties": {
+          "found": { "type": "boolean" },
+          "data_boundary": { "type": "string" },
+          "entries": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "bank": { "type": "string" },
+                "key": { "type": "string" },
+                "value": { "type": "string" },
+                "kind": {
+                  "type": "string",
+                  "enum": ["doc_chunk", "fact", "decision", "lesson", "observation", "entity"]
+                },
+                "source": { "type": "string" },
+                "revision": { "type": "string" },
+                "trust_tier": {
+                  "type": "string",
+                  "enum": ["authoritative", "trusted", "inferred", "untrusted"]
+                },
+                "score": { "type": "number" },
+                "valid_from": { "type": "string" },
+                "valid_to": { "type": "string" },
+                "superseded_by": { "type": "string" },
+                "links": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "rel_type": {
+                        "type": "string",
+                        "enum": ["references", "depends_on", "supersedes", "contradicts"]
+                      },
+                      "to_bank": { "type": "string" },
+                      "to_key": { "type": "string" }
+                    },
+                    "required": ["rel_type", "to_bank", "to_key"],
+                    "additionalProperties": false
+                  }
+                }
+              },
+              "required": [
+                "bank",
+                "key",
+                "value",
+                "kind",
+                "source",
+                "revision",
+                "trust_tier",
+                "score"
+              ],
+              "additionalProperties": false
+            }
+          }
+        },
+        "required": ["found", "data_boundary", "entries"],
+        "additionalProperties": false
+      },
+      "requirements": {
+        "lifetime": "returns within the caller's step timeout"
+      },
+      "guarantees": [
+        "read-only",
+        "transport-bound-identity",
+        "bank-isolated",
+        "source-and-revision-preserved",
+        "query-recall",
+        "grants-enforced",
+        "metrics-emitted",
+        "inspectable"
+      ],
+      "errors": ["invalid-input", "unauthenticated", "access-denied", "backend-unavailable"],
+      "metrics": [
+        "memory-ops",
+        "memory-refusals",
+        "memory-recall-hit-rate",
+        "memory-recall-cost"
+      ]
+    },
+    "remember": {
+      "name": "remember",
+      "input": {
+        "type": "object",
+        "properties": {
+          "run_id": { "type": "string" },
+          "bank": { "type": "string" },
+          "key": { "type": "string" },
+          "value": { "type": "string" },
+          "kind": {
+            "type": "string",
+            "enum": ["doc_chunk", "fact", "decision", "lesson", "observation", "entity"]
+          },
+          "source": { "type": "string" },
+          "revision": { "type": "string" },
+          "metadata": { "type": "object" },
+          "valid_from": { "type": "string" },
+          "valid_to": { "type": "string" },
+          "superseded_by": { "type": "string" }
+        },
+        "required": ["bank", "key", "value", "source", "revision"],
+        "additionalProperties": false
+      },
+      "output": {
+        "type": "object",
+        "properties": {
+          "bank": { "type": "string" },
+          "key": { "type": "string" },
+          "source": { "type": "string" },
+          "revision": { "type": "string" },
+          "trust_tier": {
+            "type": "string",
+            "enum": ["authoritative", "trusted", "inferred", "untrusted"]
+          }
+        },
+        "required": ["bank", "key", "source", "revision", "trust_tier"],
+        "additionalProperties": false
+      },
+      "requirements": {
+        "lifetime": "returns within the caller's step timeout"
+      },
+      "guarantees": [
+        "idempotent",
+        "durable",
+        "transport-bound-identity",
+        "server-stamped-trust",
+        "secret-rejected",
+        "source-and-revision-preserved",
+        "grants-enforced",
+        "metrics-emitted",
+        "inspectable"
+      ],
+      "errors": ["invalid-input", "unauthenticated", "access-denied", "backend-unavailable"],
+      "metrics": ["memory-ops", "memory-refusals"]
+    },
+    "forget": {
+      "name": "forget",
+      "input": {
+        "type": "object",
+        "properties": {
+          "run_id": { "type": "string" },
+          "bank": { "type": "string" },
+          "key": { "type": "string" }
+        },
+        "required": ["bank", "key"],
+        "additionalProperties": false
+      },
+      "output": {
+        "type": "object",
+        "properties": {
+          "bank": { "type": "string" },
+          "key": { "type": "string" },
+          "forgotten": { "type": "boolean" }
+        },
+        "required": ["bank", "key", "forgotten"],
+        "additionalProperties": false
+      },
+      "requirements": {
+        "lifetime": "returns within the caller's step timeout"
+      },
+      "guarantees": [
+        "idempotent",
+        "forgotten-not-recalled",
+        "transport-bound-identity",
+        "grants-enforced",
+        "metrics-emitted",
+        "inspectable"
+      ],
+      "errors": ["invalid-input", "unauthenticated", "access-denied", "backend-unavailable"],
+      "metrics": ["memory-ops", "memory-refusals"]
+    },
+    "link": {
+      "name": "link",
+      "input": {
+        "type": "object",
+        "properties": {
+          "run_id": { "type": "string" },
+          "bank": { "type": "string" },
+          "from_key": { "type": "string" },
+          "rel_type": {
+            "type": "string",
+            "enum": ["references", "depends_on", "supersedes", "contradicts"]
+          },
+          "to_bank": { "type": "string" },
+          "to_key": { "type": "string" },
+          "source": { "type": "string" },
+          "revision": { "type": "string" }
+        },
+        "required": ["bank", "from_key", "rel_type", "to_bank", "to_key", "source", "revision"],
+        "additionalProperties": false
+      },
+      "output": {
+        "type": "object",
+        "properties": {
+          "bank": { "type": "string" },
+          "from_key": { "type": "string" },
+          "rel_type": {
+            "type": "string",
+            "enum": ["references", "depends_on", "supersedes", "contradicts"]
+          },
+          "to_bank": { "type": "string" },
+          "to_key": { "type": "string" }
+        },
+        "required": ["bank", "from_key", "rel_type", "to_bank", "to_key"],
+        "additionalProperties": false
+      },
+      "requirements": {
+        "lifetime": "returns within the caller's step timeout"
+      },
+      "guarantees": [
+        "idempotent",
+        "transport-bound-identity",
+        "grants-enforced",
+        "metrics-emitted",
+        "inspectable"
+      ],
+      "errors": ["invalid-input", "unauthenticated", "access-denied", "not-found", "backend-unavailable"],
+      "metrics": ["memory-ops", "memory-refusals"]
+    }
+  },
+  "notes": [
+    "Transport-bound identity: principal, role, mounted banks (ro/rw), and trust_stamp are derived strictly from the verified credential; caller payloads cannot assert role or trust_tier.",
+    "recall with omitted banks searches only the caller's mounted banks and excludes untrusted entries from non-owned banks unless min_trust='untrusted' is explicitly requested.",
+    "Every remember write runs deterministic secret scrubbing and local CPU embedding without external LLM calls; forget atomically removes SQL, FTS, pgvector, and edge records."
+  ]
+}

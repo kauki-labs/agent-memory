@@ -1,0 +1,6 @@
+apiVersion: v2
+name: agent-memory
+description: Cluster-hosted Memory Seam v2 (memory-gateway + air-gapped memory-embed)
+type: application
+version: 0.1.0
+appVersion: "0.1.0"

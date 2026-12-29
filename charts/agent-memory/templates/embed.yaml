@@ -1,0 +1,76 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: memory-embed
+  labels:
+    app.kubernetes.io/name: memory-embed
+    {{- include "agent-memory.labels" . | nindent 4 }}
+  annotations:
+    reloader.stakater.com/auto: "true"
+spec:
+  replicas: {{ .Values.embed.replicas }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: memory-embed
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: memory-embed
+        {{- include "agent-memory.labels" . | nindent 8 }}
+    spec:
+      serviceAccountName: {{ .Values.serviceAccount.name }}
+      automountServiceAccountToken: false
+      securityContext:
+        {{- include "agent-memory.podSecurityContext" . | nindent 8 }}
+      containers:
+        - name: memory-embed
+          image: {{ printf "%s@%s" .Values.embed.image.repository .Values.embed.image.digest | quote }}
+          imagePullPolicy: {{ .Values.embed.image.pullPolicy }}
+          securityContext:
+            {{- include "agent-memory.containerSecurityContext" . | nindent 12 }}
+          env:
+            - name: EMBED_BIND_ADDR
+              value: {{ printf "0.0.0.0:%d" (int .Values.embed.port) | quote }}
+            - name: EMBED_MODEL_DIR
+              value: {{ .Values.embed.modelDir | quote }}
+            - name: EMBED_THREADS
+              value: {{ .Values.embed.threads | quote }}
+            - name: EMBED_MAX_BATCH
+              value: {{ .Values.embed.maxBatch | quote }}
+            - name: EMBED_BACKEND
+              value: "candle-bert"
+          ports:
+            - name: http
+              containerPort: {{ .Values.embed.port }}
+              protocol: TCP
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 15
+            periodSeconds: 20
+          resources:
+            {{- toYaml .Values.embed.resources | nindent 12 }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: memory-embed
+  labels:
+    app.kubernetes.io/name: memory-embed
+    {{- include "agent-memory.labels" . | nindent 4 }}
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: memory-embed
+  ports:
+    - name: http
+      port: {{ .Values.embed.port }}
+      targetPort: http
+      protocol: TCP
