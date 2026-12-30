@@ -312,7 +312,7 @@ async fn org_memory_cli_should_satisfy_v1_subprocess_contract_and_fail_closed() 
             "call",
             "remember",
         ],
-        Some(r#"{"role":"writer","run_id":"r-cli-1","key":"k1","value":"openbao transit unseal","source":"docs/s.md","revision":"r1","scope":"repo-docs"}"#),
+        Some(r#"{"role":"writer","run_id":"r-cli-1","key":"k1","value":"kms transit unseal","source":"docs/s.md","revision":"r1","scope":"repo-docs"}"#),
     )
     .await?;
     assert_eq!(code_rem, 0, "stderr: {err_rem}");
@@ -331,7 +331,7 @@ async fn org_memory_cli_should_satisfy_v1_subprocess_contract_and_fail_closed() 
             "call",
             "recall",
         ],
-        Some(r#"{"role":"reader","run_id":"r-cli-1","query":"openbao transit","scope":"repo-docs","limit":3}"#),
+        Some(r#"{"role":"reader","run_id":"r-cli-1","query":"kms transit","scope":"repo-docs","limit":3}"#),
     )
     .await?;
     assert_eq!(code_rec, 0);

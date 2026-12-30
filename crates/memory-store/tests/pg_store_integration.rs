@@ -184,8 +184,8 @@ fn writer_identity(bank: &str, trust_stamp: TrustTier) -> CallerIdentity {
 #[test]
 fn tsquery_builder_should_strip_stopwords_and_join_with_or() {
     assert_eq!(
-        build_or_tsquery("How do secrets reach the apps cluster from OpenBao?"),
-        Some("secrets | reach | apps | cluster | openbao".into())
+        build_or_tsquery("How do secrets reach the apps cluster from vault?"),
+        Some("secrets | reach | apps | cluster | vault".into())
     );
     assert_eq!(build_or_tsquery("!!!"), None);
 }
@@ -218,7 +218,7 @@ async fn store_should_verify_pgvector_capability_and_hybrid_rrf_recall() -> anyh
                 run_id: Some("run-1".into()),
                 bank: "infra/repo-docs".into(),
                 key: "kb:vault#unseal".into(),
-                value: "Hub OpenBao seals via Cloudflare Worker transit key.".into(),
+                value: "Secret store seals via remote KMS transit key.".into(),
                 kind: EntryKind::DocChunk,
                 source: "docs/design/secrets-map.md#L10-L25".into(),
                 revision: "rev-sha1".into(),
@@ -238,10 +238,11 @@ async fn store_should_verify_pgvector_capability_and_hybrid_rrf_recall() -> anyh
             &RememberRequest {
                 run_id: Some("run-1".into()),
                 bank: "infra/repo-docs".into(),
-                key: "kb:netpol#kuberouter".into(),
-                value: "kube-router enforces centralized NetworkPolicy on kauki-apps.".into(),
+                key: "kb:netpol#controller".into(),
+                value: "NetworkPolicy controller enforces centralized rules on apps-cluster."
+                    .into(),
                 kind: EntryKind::DocChunk,
-                source: "docs/decisions/apps-netpol-kube-router.md#L1-L40".into(),
+                source: "docs/decisions/apps-netpol.md#L1-L40".into(),
                 revision: "rev-sha2".into(),
                 metadata: None,
                 valid_from: None,
@@ -259,7 +260,7 @@ async fn store_should_verify_pgvector_capability_and_hybrid_rrf_recall() -> anyh
             &RecallRequest {
                 run_id: Some("run-1".into()),
                 key: None,
-                query: Some("Cloudflare Worker transit".into()),
+                query: Some("remote KMS transit".into()),
                 banks: Some(vec!["infra/repo-docs".into()]),
                 kinds: None,
                 min_trust: None,
