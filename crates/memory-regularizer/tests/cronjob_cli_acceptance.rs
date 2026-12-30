@@ -346,7 +346,33 @@ async fn cli_should_mint_scoped_inferred_token_and_sync_tier2_into_curated_end_t
     assert!(!verified.can_write("work/traces"));
     assert!(verified.can_write("org/curated"));
 
-    // Step 2: sync subcommand uses ONLY the minted scoped token (no admin token) to export + regularize.
+    // Step 2a: sync refuses silently truncated exports when source bank exceeds --max-entries.
+    let truncated_out = tokio::process::Command::new(bin)
+        .args([
+            "sync",
+            "--gateway-url",
+            &gw_url,
+            "--token-file",
+            scoped_tok_path.to_str().context("scoped path")?,
+            "--source-bank",
+            "work/traces",
+            "--curated-bank",
+            "org/curated",
+            "--max-entries",
+            "1",
+            "--deterministic",
+        ])
+        .output()
+        .await
+        .context("invoke memory-regularizer sync truncation check")?;
+    let trunc_stderr = String::from_utf8_lossy(&truncated_out.stderr);
+    anyhow::ensure!(
+        !truncated_out.status.success() && trunc_stderr.contains("--max-entries"),
+        "sync must fail loudly on truncated export, got status={:?} stderr={trunc_stderr}",
+        truncated_out.status.code()
+    );
+
+    // Step 2b: sync subcommand uses ONLY the minted scoped token (no admin token) to export + regularize.
     let sync_out = tokio::process::Command::new(bin)
         .args([
             "sync",
@@ -378,6 +404,87 @@ async fn cli_should_mint_scoped_inferred_token_and_sync_tier2_into_curated_end_t
     assert_eq!(report["entries_written"], 2);
     assert_eq!(report["entries_superseded"], 1);
 
+    // Step 2c: dry-run preloads existing curated entries so versioned supersession is previewed without mutating org/curated.
+    let val_v3 =
+        "KEY: service/api/timeout/v3\nAPI upstream timeout was tuned to 60 seconds in preview.";
+    let seed_v2_curated = CallerIdentity {
+        principal: "test:curated-seeder".to_owned(),
+        role: "regularizer".to_owned(),
+        trust_stamp: TrustTier::Inferred,
+        run_id: Some("seed-curated-v2".to_owned()),
+        mounts: vec![BankMount {
+            bank: "org/curated".to_owned(),
+            mode: MountMode::Rw,
+        }],
+    };
+    store
+        .remember(
+            &seed_v2_curated,
+            "seed-curated-v2",
+            &RememberRequest {
+                run_id: Some("seed-curated-v2".to_owned()),
+                bank: "org/curated".to_owned(),
+                key: "service/api/timeout/v2".to_owned(),
+                value: "API upstream timeout is 45 seconds.".to_owned(),
+                kind: EntryKind::Decision,
+                source: "runs/seed-2.log".to_owned(),
+                revision: "r2".to_owned(),
+                metadata: None,
+                valid_from: None,
+                valid_to: None,
+                superseded_by: None,
+            },
+            &deterministic_hash_embed("API upstream timeout is 45 seconds."),
+        )
+        .await?;
+    store
+        .remember(
+            &seeder,
+            "seed-3",
+            &RememberRequest {
+                run_id: Some("run-seed-3".to_owned()),
+                bank: "work/traces".to_owned(),
+                key: "trace-timeout-v3".to_owned(),
+                value: val_v3.to_owned(),
+                kind: EntryKind::Decision,
+                source: "runs/seed-3.log".to_owned(),
+                revision: "r3".to_owned(),
+                metadata: None,
+                valid_from: Some(t0 + Duration::minutes(9)),
+                valid_to: None,
+                superseded_by: None,
+            },
+            &deterministic_hash_embed(val_v3),
+        )
+        .await?;
+    let dry_out = tokio::process::Command::new(bin)
+        .args([
+            "sync",
+            "--gateway-url",
+            &gw_url,
+            "--token-file",
+            scoped_tok_path.to_str().context("scoped path")?,
+            "--source-bank",
+            "work/traces",
+            "--curated-bank",
+            "org/curated",
+            "--deterministic",
+            "--dry-run",
+        ])
+        .output()
+        .await
+        .context("invoke memory-regularizer sync --dry-run")?;
+    anyhow::ensure!(
+        dry_out.status.success(),
+        "dry-run sync failed: {}",
+        String::from_utf8_lossy(&dry_out.stderr)
+    );
+    let dry_report: serde_json::Value = serde_json::from_slice(&dry_out.stdout)?;
+    assert!(
+        dry_report["entries_superseded"].as_u64().unwrap_or(0) >= 2,
+        "dry-run must preview supersession against pre-existing curated service/api/timeout/v2: {dry_report}"
+    );
+
     let reader = CallerIdentity {
         principal: "test:reader".to_owned(),
         role: "reader".to_owned(),
@@ -391,9 +498,15 @@ async fn cli_should_mint_scoped_inferred_token_and_sync_tier2_into_curated_end_t
     let active = store
         .list_bank_entries(&reader, "verify-active", "org/curated", false, 50, 0)
         .await?;
-    assert_eq!(active.len(), 1);
-    assert_eq!(active[0].key, "service/api/timeout-v2");
-    assert_eq!(active[0].trust_tier, TrustTier::Inferred);
+    assert!(
+        active.iter().all(|e| e.key != "service/api/timeout/v3"),
+        "dry-run must not mutate org/curated"
+    );
+    assert!(
+        active
+            .iter()
+            .any(|e| e.key == "service/api/timeout-v2" && e.trust_tier == TrustTier::Inferred)
+    );
 
     let all = store
         .list_bank_entries(&reader, "verify-all", "org/curated", true, 50, 0)
@@ -508,20 +621,40 @@ async fn sync_should_succeed_on_empty_bank_and_fail_fast_when_llm_token_file_is_
 }
 
 #[rstest]
-#[case("http://127.0.0.1:8443", "work/traces", "org/curated", "3601")]
-#[case("http://127.0.0.1:8443", "work/traces", "org/curated", "30")]
-#[case("http://127.0.0.1:8443", "work/traces", "work/traces", "1800")]
+#[case(
+    "http://127.0.0.1:8443",
+    "work/traces",
+    "org/curated",
+    "3601",
+    "ttl_secs must be in"
+)]
+#[case(
+    "http://127.0.0.1:8443",
+    "work/traces",
+    "org/curated",
+    "30",
+    "ttl_secs must be in"
+)]
+#[case(
+    "http://127.0.0.1:8443",
+    "work/traces",
+    "work/traces",
+    "1800",
+    "source_bank and curated_bank must be distinct"
+)]
 #[case(
     "http://memory.example.internal:8443",
     "work/traces",
     "org/curated",
-    "1800"
+    "1800",
+    "must use https://"
 )]
 fn mint_token_should_reject_invalid_ttl_identical_banks_and_non_loopback_http(
     #[case] gateway_url: &str,
     #[case] source_bank: &str,
     #[case] curated_bank: &str,
     #[case] ttl_secs: &str,
+    #[case] expected_diagnostic: &str,
 ) -> anyhow::Result<()> {
     let dir = PathBuf::from(format!("/tmp/amcron-neg-{}", Uuid::new_v4().simple()));
     std::fs::create_dir_all(&dir)?;
@@ -555,12 +688,12 @@ fn mint_token_should_reject_invalid_ttl_identical_banks_and_non_loopback_http(
     let _ = std::fs::remove_dir_all(&dir);
 
     anyhow::ensure!(
-        !stderr.contains("unrecognized subcommand"),
-        "mint-token subcommand is not implemented yet: {stderr}"
-    );
-    anyhow::ensure!(
         failed,
         "mint-token should have rejected ({gateway_url}, {source_bank}, {curated_bank}, {ttl_secs})"
+    );
+    anyhow::ensure!(
+        stderr.contains(expected_diagnostic),
+        "expected validation diagnostic '{expected_diagnostic}' in stderr, got: {stderr}"
     );
     anyhow::ensure!(
         !created,

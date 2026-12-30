@@ -729,6 +729,16 @@ pub struct DryRunSink {
     entries: Mutex<Vec<ExistingCuratedSummary>>,
 }
 
+impl DryRunSink {
+    /// Construct a dry-run preview sink pre-populated with existing curated entries.
+    #[must_use]
+    pub fn with_existing(existing: Vec<ExistingCuratedSummary>) -> Self {
+        Self {
+            entries: Mutex::new(existing),
+        }
+    }
+}
+
 impl CuratedSink for DryRunSink {
     fn list_existing<'a>(
         &'a self,

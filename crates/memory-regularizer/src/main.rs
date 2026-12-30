@@ -400,7 +400,7 @@ async fn run_cli(cli: Cli) -> Result<(), String> {
 
             let cfg = RegularizerConfig {
                 source_bank: source_bank.clone(),
-                curated_bank,
+                curated_bank: curated_bank.clone(),
                 model: if deterministic {
                     "deterministic-heuristic-v1".to_owned()
                 } else {
@@ -428,13 +428,23 @@ async fn run_cli(cli: Cli) -> Result<(), String> {
             })
             .map_err(|err| err.to_string())?;
 
+            // Fetch one entry beyond max_entries so a growing backlog fails loudly instead of silently truncating.
             let entries = gateway_sink
-                .export_tier2_bank(&source_bank, max_entries)
+                .export_tier2_bank(&source_bank, max_entries.saturating_add(1))
                 .await
                 .map_err(|err| err.to_string())?;
+            if entries.len() > max_entries {
+                return Err(format!(
+                    "source bank '{source_bank}' has more than --max-entries ({max_entries}) active entries; raise --max-entries or expire older entries before syncing"
+                ));
+            }
 
             let report = if dry_run {
-                let preview_sink = DryRunSink::default();
+                let existing = gateway_sink
+                    .list_existing(&curated_bank)
+                    .await
+                    .map_err(|err| err.to_string())?;
+                let preview_sink = DryRunSink::with_existing(existing);
                 regularizer
                     .run(&entries, llm_box.as_ref(), &preview_sink)
                     .await
