@@ -98,9 +98,7 @@ pub fn redact_secrets(text: &str) -> RedactionResult {
     // Strip complete PEM private key blocks first so key material lines never survive.
     if PEM_BLOCK_RE.is_match(&current) {
         let count = PEM_BLOCK_RE.find_iter(&current).count();
-        for _ in 0..count {
-            redacted_kinds.push("pem-private-key");
-        }
+        redacted_kinds.extend(std::iter::repeat_n("pem-private-key", count));
         current = PEM_BLOCK_RE
             .replace_all(&current, "[REDACTED:pem-private-key]")
             .into_owned();
@@ -112,9 +110,7 @@ pub fn redact_secrets(text: &str) -> RedactionResult {
         }
         let count = rule.pattern.find_iter(&current).count();
         if count > 0 {
-            for _ in 0..count {
-                redacted_kinds.push(rule.kind);
-            }
+            redacted_kinds.extend(std::iter::repeat_n(rule.kind, count));
             let replacement = format!("[REDACTED:{}]", rule.kind);
             current = rule
                 .pattern

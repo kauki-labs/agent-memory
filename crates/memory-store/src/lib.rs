@@ -884,12 +884,12 @@ impl PgMemoryStore {
         let rows = sqlx::query(
             r#"
             SELECT bank_id, key, value, kind, source, revision,
-                   trust_tier, run_id, created_at, superseded_by
+                   trust_tier, run_id, valid_from AS created_at, superseded_by
             FROM entries
             WHERE bank_id = $1
               AND (valid_to IS NULL OR valid_to > now())
               AND ($2::boolean OR superseded_by IS NULL)
-            ORDER BY created_at ASC, key ASC
+            ORDER BY valid_from ASC, key ASC
             LIMIT $3
             "#,
         )

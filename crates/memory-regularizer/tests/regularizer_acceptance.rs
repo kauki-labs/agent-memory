@@ -653,3 +653,63 @@ async fn regularizer_should_strip_secrets_before_llm_and_block_tier3_secret_leak
 
     Ok(())
 }
+
+#[tokio::test]
+async fn regularizer_should_reject_ungrounded_evidence_and_invalid_kinds_when_llm_hallucinates()
+-> anyhow::Result<()> {
+    let pg = EphemeralPostgres::start()?;
+    let store = pg.connect().await?;
+    let curated_bank = "org/curated";
+    store
+        .ensure_bank(curated_bank, BankTier::Curated, None)
+        .await?;
+
+    let entries = vec![Tier2Entry {
+        bank: "work/traces".to_owned(),
+        key: "trace-1".to_owned(),
+        value: "Worker pool concurrency limit was tuned to 16 threads.".to_owned(),
+        kind: EntryKind::Observation,
+        source: "runs/worker-1.log".to_owned(),
+        revision: "r1".to_owned(),
+        trust_tier: TrustTier::Trusted,
+        run_id: "worker-run-1".to_owned(),
+        created_at: Utc::now(),
+    }];
+
+    let llm = RecordingMockLlm::new(vec![
+        RegularizerCandidate {
+            kind: EntryKind::Fact,
+            key: "worker/hallucinated".to_owned(),
+            value: "Worker pool runs 1024 threads.".to_owned(),
+            source_run_id: "worker-run-1".to_owned(),
+            evidence_quote: "completely fabricated quote not present in source".to_owned(),
+            supersedes: None,
+        },
+        RegularizerCandidate {
+            kind: EntryKind::Observation,
+            key: "worker/raw-observation".to_owned(),
+            value: "Worker pool concurrency limit was tuned to 16 threads.".to_owned(),
+            source_run_id: "worker-run-1".to_owned(),
+            evidence_quote: "Worker pool concurrency limit was tuned to 16 threads".to_owned(),
+            supersedes: None,
+        },
+        RegularizerCandidate {
+            kind: EntryKind::Fact,
+            key: "worker/concurrency".to_owned(),
+            value: "Worker pool concurrency limit is 16 threads.".to_owned(),
+            source_run_id: "worker-run-1".to_owned(),
+            evidence_quote: "Worker pool concurrency limit was tuned to 16 threads".to_owned(),
+            supersedes: None,
+        },
+    ]);
+
+    let regularizer = Regularizer::new(base_config(curated_bank))?;
+    let sink = PgStoreSink::new(store.clone(), "regularizer:test", deterministic_hash_embed);
+    let report = regularizer.run(&entries, &llm, &sink).await?;
+
+    assert_eq!(report.rejected_ungrounded, 1);
+    assert_eq!(report.rejected_schema, 1);
+    assert_eq!(report.entries_written, 1);
+    assert_eq!(report.written_entries[0].key, "worker/concurrency");
+    Ok(())
+}
