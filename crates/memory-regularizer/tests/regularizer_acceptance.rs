@@ -1307,9 +1307,50 @@ async fn regularizer_should_paginate_curated_entries_beyond_500_for_supersession
         .await?;
 
     assert_eq!(report.entries_written, 1);
-    assert_eq!(
-        report.entries_superseded, 1,
+    assert!(
+        report.entries_superseded == 1,
         "predecessor beyond 500 rows must be discovered via pagination and superseded"
+    );
+
+    // Replaying the superseded predecessor alone must NOT clear its superseded_by marker.
+    let replay_old = vec![Tier2Entry {
+        bank: "work/traces".to_owned(),
+        key: "service/target/v1".to_owned(),
+        value: "Seeded fact number 504 for pagination verification.".to_owned(),
+        kind: EntryKind::Fact,
+        source: "seed/log".to_owned(),
+        revision: "r1".to_owned(),
+        trust_tier: TrustTier::Untrusted,
+        run_id: "replay-old".to_owned(),
+        created_at: Utc::now(),
+    }];
+    regularizer
+        .run(&replay_old, &DeterministicRegularizerLlm, &sink)
+        .await?;
+    let reader = reader_identity(curated_bank);
+    let recalled_old = store
+        .recall(
+            &reader,
+            "trace-replay-old",
+            &RecallRequest {
+                run_id: Some("verify-run".to_owned()),
+                key: Some("service/target/v1".to_owned()),
+                query: None,
+                banks: Some(vec![curated_bank.to_owned()]),
+                kinds: None,
+                min_trust: Some(TrustTier::Inferred),
+                mode: RecallMode::Lexical,
+                expand_hops: 0,
+                include_expired: false,
+                include_superseded: false,
+                limit: 5,
+            },
+            None,
+        )
+        .await?;
+    assert!(
+        !recalled_old.found,
+        "replaying a superseded predecessor must keep it excluded from default recall"
     );
     Ok(())
 }
@@ -1396,7 +1437,7 @@ async fn regularizer_should_error_on_readonly_curated_mount_and_redact_secret_ru
         kind: EntryKind::Fact,
         key: "svc/port".to_owned(),
         value: "Service listens on port 8080.".to_owned(),
-        source_run_id: "[REDACTED:github-token]".to_owned(),
+        source_run_id: "redacted-run-0001".to_owned(),
         evidence_quote: "Service listens on port 8080".to_owned(),
         supersedes: None,
     }]);

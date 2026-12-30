@@ -274,10 +274,12 @@ class HindsightEvalBank:
         items = []
         for entry in traces:
             clean_val = redact_for_external_eval(entry["value"])
+            clean_run_id = redact_for_external_eval(str(entry["run_id"]))
+            clean_key = redact_for_external_eval(str(entry["key"]))
             items.append(
                 {
                     "content": clean_val,
-                    "context": f"run_id={entry['run_id']} trust_tier={entry['trust_tier']} key={entry['key']}",
+                    "context": f"run_id={clean_run_id} trust_tier={entry['trust_tier']} key={clean_key}",
                     "timestamp": entry["created_at"],
                 }
             )

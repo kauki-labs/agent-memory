@@ -1015,7 +1015,7 @@ impl PgMemoryStore {
                 metadata = EXCLUDED.metadata,
                 valid_from = EXCLUDED.valid_from,
                 valid_to = EXCLUDED.valid_to,
-                superseded_by = EXCLUDED.superseded_by,
+                superseded_by = COALESCE(EXCLUDED.superseded_by, entries.superseded_by),
                 embedding = EXCLUDED.embedding,
                 updated_at = now()
             WHERE entries.trust_rank <= EXCLUDED.trust_rank

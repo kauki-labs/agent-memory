@@ -95,9 +95,12 @@ impl Regularizer {
         ordered.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.key.cmp(&b.key)));
 
         // Pre-LLM deterministic secret redaction across every field before any prompt is built.
+        // Assign distinct opaque aliases to distinct secret-bearing run_ids so unrelated runs
+        // never collapse into the same run_index bucket.
         let mut scrubbed = Vec::with_capacity(ordered.len());
+        let mut redacted_run_aliases: HashMap<String, String> = HashMap::new();
         for entry in ordered {
-            let (clean_entry, count) = redact_tier2_entry(&entry);
+            let (clean_entry, count) = redact_tier2_entry(&entry, &mut redacted_run_aliases);
             report.secrets_redacted += count;
             scrubbed.push(clean_entry);
         }
@@ -365,12 +368,24 @@ fn is_valid_entry_key(key: &str) -> bool {
     !trimmed.is_empty() && trimmed == key && key.len() <= 256 && !key.chars().any(char::is_control)
 }
 
-fn redact_tier2_entry(entry: &Tier2Entry) -> (Tier2Entry, usize) {
+fn redact_tier2_entry(
+    entry: &Tier2Entry,
+    redacted_run_aliases: &mut HashMap<String, String>,
+) -> (Tier2Entry, usize) {
     let key_r = redact_secrets(&entry.key);
     let val_r = redact_secrets(&entry.value);
     let src_r = redact_secrets(&entry.source);
     let rev_r = redact_secrets(&entry.revision);
     let run_r = redact_secrets(&entry.run_id);
+    let clean_run_id = if run_r.redacted_kinds.is_empty() {
+        run_r.text
+    } else {
+        let next_idx = redacted_run_aliases.len() + 1;
+        redacted_run_aliases
+            .entry(entry.run_id.clone())
+            .or_insert_with(|| format!("redacted-run-{next_idx:04}"))
+            .clone()
+    };
     let total = key_r.redacted_kinds.len()
         + val_r.redacted_kinds.len()
         + src_r.redacted_kinds.len()
@@ -385,7 +400,7 @@ fn redact_tier2_entry(entry: &Tier2Entry) -> (Tier2Entry, usize) {
             source: src_r.text,
             revision: rev_r.text,
             trust_tier: entry.trust_tier,
-            run_id: run_r.text,
+            run_id: clean_run_id,
             created_at: entry.created_at,
         },
         total,
