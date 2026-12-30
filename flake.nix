@@ -65,6 +65,9 @@
             inherit pkgs memory-embed;
             modelDir = bge-small-en-v1-5;
           };
+          regularizer-image = import ./nix/regularizer-image.nix {
+            inherit pkgs memory-regularizer;
+          };
         }
       );
 
@@ -87,12 +90,13 @@
           program = toString (
             pkgs.writeShellScript "push-image" ''
               set -euo pipefail
-              TARGET="''${1:?usage: push-image <gateway|embed> <tag>}"
-              TAG="''${2:?usage: push-image <gateway|embed> <tag>}"
+              TARGET="''${1:?usage: push-image <gateway|embed|regularizer> <tag>}"
+              TAG="''${2:?usage: push-image <gateway|embed|regularizer> <tag>}"
               REGISTRY="''${REGISTRY_URL:-ghcr.io/kauki-labs}"
               case "$TARGET" in
-                gateway) ATTR=".#packages.x86_64-linux.gateway-image"; NAME="memory-gateway" ;;
-                embed)   ATTR=".#packages.x86_64-linux.embedder-image"; NAME="memory-embed" ;;
+                gateway)     ATTR=".#packages.x86_64-linux.gateway-image"; NAME="memory-gateway" ;;
+                embed)       ATTR=".#packages.x86_64-linux.embedder-image"; NAME="memory-embed" ;;
+                regularizer) ATTR=".#packages.x86_64-linux.regularizer-image"; NAME="memory-regularizer" ;;
                 *) echo "unknown image target: $TARGET" >&2; exit 2 ;;
               esac
               TARBALL="$(nix build "$ATTR" --no-link --print-out-paths)"

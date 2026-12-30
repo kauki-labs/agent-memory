@@ -163,6 +163,12 @@ impl OpenAiCompatibleLlm {
         })
     }
 
+    /// Verify that the configured bearer token file exists, is readable, and is non-empty.
+    pub fn verify_token_file(&self) -> Result<(), RegularizerError> {
+        let _ = Self::read_token(&self.token_file)?;
+        Ok(())
+    }
+
     fn read_token(path: &Path) -> Result<String, RegularizerError> {
         let raw = std::fs::read_to_string(path).map_err(|err| RegularizerError::InvalidConfig {
             reason: format!("failed to read llm token file '{}': {err}", path.display()),

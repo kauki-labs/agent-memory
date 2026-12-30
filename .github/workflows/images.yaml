@@ -1,8 +1,9 @@
 name: Container Images
-# Builds x86_64-linux memory-gateway and memory-embed OCI images via Nix (with
-# pinned BAAI/bge-small-en-v1.5 weights baked into memory-embed), pushes them
-# to GHCR using the per-run GITHUB_TOKEN (zero static registry credentials),
-# and attaches keyless OIDC SLSA build-provenance attestations.
+# Builds x86_64-linux memory-gateway, memory-embed, and memory-regularizer OCI
+# images via Nix (with pinned BAAI/bge-small-en-v1.5 weights baked into
+# memory-embed), pushes them to GHCR using the per-run GITHUB_TOKEN (zero static
+# registry credentials), and attaches keyless OIDC SLSA build-provenance
+# attestations.
 on:
   push:
     branches: [main]
@@ -39,6 +40,9 @@ jobs:
           - target: embed
             attr: ".#packages.x86_64-linux.embedder-image"
             image: "memory-embed"
+          - target: regularizer
+            attr: ".#packages.x86_64-linux.regularizer-image"
+            image: "memory-regularizer"
     permissions:
       contents: read
       packages: write
