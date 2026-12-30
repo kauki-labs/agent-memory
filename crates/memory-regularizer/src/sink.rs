@@ -1,22 +1,35 @@
 //! Target Tier 3 sink abstractions (`PgStoreSink`, `GatewayHttpSink`, and `DryRunSink`).
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use chrono::{DateTime, Utc};
 use memory_proto::{
     BankMount, CallerIdentity, EntryKind, ListBanksResponse, MountMode, RememberRequest, TrustTier,
+    validate_bank_id,
 };
 use memory_store::{ExportedEntry, PgMemoryStore, UpsertSupersedeResponse};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
+use uuid::Uuid;
 
 use crate::errors::RegularizerError;
 use crate::llm::{BoxFuture, validate_endpoint_url};
 use crate::schema::{ExistingCuratedSummary, Tier2Entry};
 
 const EXPORT_PAGE_SIZE: usize = 500;
+
+/// Minimum allowed TTL (seconds) for short-lived regularizer batch tokens.
+pub const MIN_REGULARIZER_TOKEN_TTL_SECS: i64 = 60;
+
+/// Maximum allowed TTL (seconds) for short-lived regularizer batch tokens.
+///
+/// Kept to 1 hour (well below the gateway's 24-hour ceiling) so CronJob tokens
+/// expire promptly even if a batch pod terminates abnormally.
+pub const MAX_REGULARIZER_TOKEN_TTL_SECS: i64 = 3600;
 
 /// Validated curated entry ready to write to Tier 3.
 #[derive(Debug, Clone)]
@@ -225,28 +238,217 @@ pub struct GatewayHttpSink {
     cached_token_trust: Mutex<Option<([u8; 32], TrustTier)>>,
 }
 
+/// Configuration for minting a short-lived, least-privilege regularizer token via `POST /v2/tokens`.
+#[derive(Debug, Clone)]
+pub struct MintRegularizerTokenConfig {
+    /// Base URL of `memory-gateway` (`:8443` listener).
+    pub base_url: String,
+    /// Path to a `0600` admin bootstrap token file authorized for `POST /v2/tokens`.
+    pub admin_token_file: PathBuf,
+    /// Optional custom CA certificate PEM path.
+    pub ca_cert: Option<PathBuf>,
+    /// Principal string bound to the minted token (for example `regularizer:cronjob`).
+    pub principal: String,
+    /// Source Tier 2 bank mounted read-only (`ro`).
+    pub source_bank: String,
+    /// Destination Tier 3 curated bank mounted read-write (`rw`).
+    pub curated_bank: String,
+    /// Requested token lifetime in seconds (`60..=3600`).
+    pub ttl_secs: i64,
+    /// Destination file where the opaque bearer token is written with `0600` permissions.
+    pub output_token_file: PathBuf,
+}
+
+/// Non-secret metadata returned after writing a minted regularizer token to disk.
+#[derive(Debug, Clone, Serialize)]
+pub struct MintedRegularizerTokenInfo {
+    /// Revocable token UUID recorded in PostgreSQL.
+    pub token_id: Uuid,
+    /// UTC expiration timestamp.
+    pub expires_at: DateTime<Utc>,
+    /// Read-only Tier 2 source bank mounted on the token.
+    pub source_bank: String,
+    /// Read-write Tier 3 curated bank mounted on the token.
+    pub curated_bank: String,
+    /// Hard-capped trust tier stamped by the minted token (always `TrustTier::Inferred`).
+    pub trust_stamp: TrustTier,
+}
+
+#[derive(Deserialize)]
+struct MintTokenApiResponse {
+    token_id: Uuid,
+    bearer_token: String,
+    expires_at: DateTime<Utc>,
+}
+
+fn build_gateway_http_client(
+    raw_base_url: &str,
+    ca_cert: Option<&Path>,
+) -> Result<(String, reqwest::Client), RegularizerError> {
+    let (base_url, https_only) = validate_endpoint_url(raw_base_url, "gateway base_url")?;
+    let mut builder = reqwest::Client::builder()
+        .use_rustls_tls()
+        .https_only(https_only)
+        .timeout(Duration::from_secs(30));
+    if let Some(ca_path) = ca_cert {
+        let pem = std::fs::read(ca_path).map_err(|err| RegularizerError::InvalidConfig {
+            reason: format!("failed to read ca_cert '{}': {err}", ca_path.display()),
+        })?;
+        let cert = reqwest::Certificate::from_pem(&pem).map_err(|err| {
+            RegularizerError::InvalidConfig {
+                reason: format!("invalid ca_cert '{}': {err}", ca_path.display()),
+            }
+        })?;
+        builder = builder.add_root_certificate(cert);
+    }
+    let http = builder.build().map_err(|err| RegularizerError::Sink {
+        reason: format!("failed to build gateway HTTP client: {err}"),
+    })?;
+    Ok((base_url, http))
+}
+
+fn write_secret_file_0600(path: &Path, secret: &str) -> Result<(), RegularizerError> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = path.file_name().and_then(|n| n.to_str()).ok_or_else(|| {
+        RegularizerError::InvalidConfig {
+            reason: format!("output_token_file '{}' must name a file", path.display()),
+        }
+    })?;
+    let tmp_path = parent.join(format!(".{file_name}.tmp.{}", Uuid::new_v4().simple()));
+
+    let write_res: Result<(), std::io::Error> = (|| {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp_path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+        file.write_all(secret.as_bytes())?;
+        file.write_all(b"\n")?;
+        file.sync_all()?;
+        std::fs::rename(&tmp_path, path)?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(RegularizerError::Sink {
+            reason: format!("failed to write token file '{}': {err}", path.display()),
+        });
+    }
+    Ok(())
+}
+
+/// Mint a short-lived `inferred`-trust token (`source_bank:ro` + `curated_bank:rw`) and write it `0600`.
+pub async fn mint_regularizer_token(
+    cfg: &MintRegularizerTokenConfig,
+) -> Result<MintedRegularizerTokenInfo, RegularizerError> {
+    validate_bank_id(&cfg.source_bank)?;
+    validate_bank_id(&cfg.curated_bank)?;
+    if cfg.source_bank == cfg.curated_bank {
+        return Err(RegularizerError::InvalidConfig {
+            reason: "source_bank and curated_bank must be distinct".to_owned(),
+        });
+    }
+    let principal = cfg.principal.trim();
+    if principal.is_empty()
+        || principal != cfg.principal
+        || principal.len() > 128
+        || principal.chars().any(char::is_control)
+    {
+        return Err(RegularizerError::InvalidConfig {
+            reason: "principal must be 1..=128 non-control characters without outer whitespace"
+                .to_owned(),
+        });
+    }
+    if !(MIN_REGULARIZER_TOKEN_TTL_SECS..=MAX_REGULARIZER_TOKEN_TTL_SECS).contains(&cfg.ttl_secs) {
+        return Err(RegularizerError::InvalidConfig {
+            reason: format!(
+                "ttl_secs must be in {MIN_REGULARIZER_TOKEN_TTL_SECS}..={MAX_REGULARIZER_TOKEN_TTL_SECS}"
+            ),
+        });
+    }
+    if cfg.output_token_file.file_name().is_none() || cfg.output_token_file.is_dir() {
+        return Err(RegularizerError::InvalidConfig {
+            reason: format!(
+                "output_token_file '{}' must be a regular file path",
+                cfg.output_token_file.display()
+            ),
+        });
+    }
+
+    let (base_url, http) = build_gateway_http_client(&cfg.base_url, cfg.ca_cert.as_deref())?;
+    let admin_token = GatewayHttpSink::read_token(&cfg.admin_token_file)?;
+
+    // Hard fail-safe: CronJob regularizer tokens are ALWAYS capped at TrustTier::Inferred.
+    let run_id = format!("regularizer-{}", Uuid::new_v4().simple());
+    let resp = http
+        .post(format!("{base_url}/v2/tokens"))
+        .bearer_auth(&admin_token)
+        .json(&json!({
+            "principal": cfg.principal,
+            "role": "regularizer",
+            "mounts": [
+                BankMount {
+                    bank: cfg.source_bank.clone(),
+                    mode: MountMode::Ro,
+                },
+                BankMount {
+                    bank: cfg.curated_bank.clone(),
+                    mode: MountMode::Rw,
+                },
+            ],
+            "trust_stamp": TrustTier::Inferred,
+            "run_id": run_id,
+            "ttl_secs": cfg.ttl_secs,
+        }))
+        .send()
+        .await
+        .map_err(|err| RegularizerError::Sink {
+            reason: format!("POST /v2/tokens failed: {err}"),
+        })?;
+
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(RegularizerError::Sink {
+            reason: format!("POST /v2/tokens returned HTTP {status}"),
+        });
+    }
+
+    let minted: MintTokenApiResponse = resp.json().await.map_err(|err| RegularizerError::Sink {
+        reason: format!("decode /v2/tokens response: {err}"),
+    })?;
+    let bearer = minted.bearer_token.trim();
+    if bearer.is_empty() {
+        return Err(RegularizerError::Sink {
+            reason: "POST /v2/tokens returned an empty bearer_token".to_owned(),
+        });
+    }
+
+    write_secret_file_0600(&cfg.output_token_file, bearer)?;
+    Ok(MintedRegularizerTokenInfo {
+        token_id: minted.token_id,
+        expires_at: minted.expires_at,
+        source_bank: cfg.source_bank.clone(),
+        curated_bank: cfg.curated_bank.clone(),
+        trust_stamp: TrustTier::Inferred,
+    })
+}
+
 impl GatewayHttpSink {
     /// Construct a verified-TLS remote `memory-gateway` sink (HTTPS-only for non-loopback hosts).
     pub fn new(cfg: GatewaySinkConfig) -> Result<Self, RegularizerError> {
-        let (base_url, https_only) = validate_endpoint_url(&cfg.base_url, "gateway base_url")?;
-        let mut builder = reqwest::Client::builder()
-            .use_rustls_tls()
-            .https_only(https_only)
-            .timeout(Duration::from_secs(30));
-        if let Some(ca_path) = &cfg.ca_cert {
-            let pem = std::fs::read(ca_path).map_err(|err| RegularizerError::InvalidConfig {
-                reason: format!("failed to read ca_cert '{}': {err}", ca_path.display()),
-            })?;
-            let cert = reqwest::Certificate::from_pem(&pem).map_err(|err| {
-                RegularizerError::InvalidConfig {
-                    reason: format!("invalid ca_cert '{}': {err}", ca_path.display()),
-                }
-            })?;
-            builder = builder.add_root_certificate(cert);
-        }
-        let http = builder.build().map_err(|err| RegularizerError::Sink {
-            reason: format!("failed to build gateway HTTP client: {err}"),
-        })?;
+        let (base_url, http) = build_gateway_http_client(&cfg.base_url, cfg.ca_cert.as_deref())?;
         Ok(Self {
             base_url,
             token_file: cfg.token_file,
