@@ -289,6 +289,7 @@ fn build_gateway_http_client(
     let mut builder = reqwest::Client::builder()
         .use_rustls_tls()
         .https_only(https_only)
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(30));
     if let Some(ca_path) = ca_cert {
         let pem = std::fs::read(ca_path).map_err(|err| RegularizerError::InvalidConfig {
@@ -392,31 +393,55 @@ pub async fn mint_regularizer_token(
 
     // Hard fail-safe: CronJob regularizer tokens are ALWAYS capped at TrustTier::Inferred.
     let run_id = format!("regularizer-{}", Uuid::new_v4().simple());
-    let resp = http
-        .post(format!("{base_url}/v2/tokens"))
-        .bearer_auth(&admin_token)
-        .json(&json!({
-            "principal": cfg.principal,
-            "role": "regularizer",
-            "mounts": [
-                BankMount {
-                    bank: cfg.source_bank.clone(),
-                    mode: MountMode::Ro,
-                },
-                BankMount {
-                    bank: cfg.curated_bank.clone(),
-                    mode: MountMode::Rw,
-                },
-            ],
-            "trust_stamp": TrustTier::Inferred,
-            "run_id": run_id,
-            "ttl_secs": cfg.ttl_secs,
-        }))
-        .send()
-        .await
-        .map_err(|err| RegularizerError::Sink {
-            reason: format!("POST /v2/tokens failed: {err}"),
-        })?;
+    let payload = json!({
+        "principal": cfg.principal,
+        "role": "regularizer",
+        "mounts": [
+            BankMount {
+                bank: cfg.source_bank.clone(),
+                mode: MountMode::Ro,
+            },
+            BankMount {
+                bank: cfg.curated_bank.clone(),
+                mode: MountMode::Rw,
+            },
+        ],
+        "trust_stamp": TrustTier::Inferred,
+        "run_id": run_id,
+        "ttl_secs": cfg.ttl_secs,
+    });
+
+    // Retry strictly on pre-HTTP connect failures (never post-connect or HTTP status errors) so
+    // fast distroless initContainers tolerate brief CNI/NetworkPolicy ipset sync windows on pod start.
+    const CONNECT_RETRY_BACKOFFS_MS: [u64; 4] = [500, 1000, 2000, 4000];
+    let endpoint = format!("{base_url}/v2/tokens");
+    let mut attempt = 0usize;
+    let resp = loop {
+        match http
+            .post(&endpoint)
+            .bearer_auth(&admin_token)
+            .json(&payload)
+            .send()
+            .await
+        {
+            Ok(resp) => break resp,
+            Err(err) if err.is_connect() && attempt < CONNECT_RETRY_BACKOFFS_MS.len() => {
+                let delay_ms = CONNECT_RETRY_BACKOFFS_MS[attempt];
+                attempt += 1;
+                tracing::warn!(
+                    attempt,
+                    delay_ms,
+                    "transient gateway connect failure while minting token; retrying"
+                );
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            }
+            Err(err) => {
+                return Err(RegularizerError::Sink {
+                    reason: format!("POST /v2/tokens failed: {err}"),
+                });
+            }
+        }
+    };
 
     let status = resp.status();
     if !status.is_success() {
