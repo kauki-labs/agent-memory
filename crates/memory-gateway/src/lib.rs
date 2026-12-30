@@ -114,6 +114,19 @@ struct MetricsQuery {
     run_id: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+struct ListEntriesQuery {
+    bank: String,
+    #[serde(default)]
+    include_superseded: bool,
+    #[serde(default = "default_export_limit")]
+    limit: usize,
+}
+
+const fn default_export_limit() -> usize {
+    200
+}
+
 impl GatewayState {
     /// Construct shared gateway state from store, embedder client, and validated config.
     #[must_use]
@@ -456,6 +469,7 @@ pub fn build_human_router(state: GatewayState) -> Router {
         .route("/healthz", get(handle_healthz))
         .route("/metrics", get(handle_prometheus_metrics))
         .route("/v2/banks", get(handle_list_banks).post(handle_ensure_bank))
+        .route("/v2/entries", get(handle_list_entries))
         .route("/v2/recall", post(handle_recall))
         .route("/v2/remember", post(handle_remember))
         .route("/v2/forget", post(handle_forget))
@@ -505,6 +519,46 @@ async fn handle_list_banks(
     let resp = state.op_list_banks(&caller, &trace_id).await?;
     Ok(with_trace(
         (StatusCode::OK, Json(resp)).into_response(),
+        &trace_id,
+    ))
+}
+
+async fn handle_list_entries(
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+    Query(query): Query<ListEntriesQuery>,
+) -> Result<Response, GatewayError> {
+    let trace_id = extract_or_mint_trace_id(&headers);
+    let caller = state.authenticate_bearer(&headers).await?;
+    state.metrics.record_op("list-entries");
+    let entries = state
+        .store
+        .list_bank_entries(
+            &caller,
+            &trace_id,
+            &query.bank,
+            query.include_superseded,
+            query.limit,
+        )
+        .await
+        .map_err(|err| {
+            if matches!(
+                err,
+                memory_store::errors::MemoryStoreError::AccessDenied { .. }
+            ) {
+                state.metrics.record_refusal("list-entries");
+            }
+            GatewayError::from(err)
+        })?;
+    Ok(with_trace(
+        (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "bank": query.bank,
+                "entries": entries,
+            })),
+        )
+            .into_response(),
         &trace_id,
     ))
 }

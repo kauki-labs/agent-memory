@@ -1,0 +1,225 @@
+//! Target Tier 3 sink abstraction (`PgStoreSink` for direct store/tests, `GatewayHttpSink` for remote).
+
+use std::sync::Arc;
+
+use memory_proto::{
+    BankMount, CallerIdentity, EntryKind, LinkRequest, MountMode, RecallMode, RecallRequest,
+    RelType, RememberRequest, TrustTier,
+};
+use memory_store::PgMemoryStore;
+use serde_json::json;
+
+use crate::errors::RegularizerError;
+use crate::llm::BoxFuture;
+use crate::schema::ExistingCuratedSummary;
+
+/// Validated curated entry ready to write to Tier 3.
+#[derive(Debug, Clone)]
+pub struct CuratedWrite {
+    /// Target Tier 3 curated bank identifier.
+    pub bank: String,
+    /// Deterministic entry key.
+    pub key: String,
+    /// Distilled factual statement.
+    pub value: String,
+    /// Entry classification (`Fact`, `Decision`, or `Lesson`).
+    pub kind: EntryKind,
+    /// Provenance source pointer.
+    pub source: String,
+    /// Regularization batch revision stamp.
+    pub revision: String,
+    /// Enforced output trust tier (never `Authoritative`).
+    pub effective_trust: TrustTier,
+    /// Originating Tier 2 `run_id`.
+    pub source_run_id: String,
+    /// Grounded verbatim evidence quote.
+    pub evidence_quote: String,
+    /// Trust tier of the originating Tier 2 entry.
+    pub derived_from_trust: TrustTier,
+    /// Model identifier that produced the candidate.
+    pub regularizer_model: String,
+    /// Optional existing Tier 3 key superseded by this write.
+    pub supersedes: Option<String>,
+}
+
+/// Result of writing one curated entry to the sink.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CuratedWriteOutcome {
+    /// Trust tier actually stamped by the backend.
+    pub stamped_trust: TrustTier,
+    /// True when an existing entry was linked and marked superseded.
+    pub superseded: bool,
+}
+
+/// Destination sink for Tier 3 curated writes and supersession linkage.
+pub trait CuratedSink: Send + Sync {
+    /// Read existing non-superseded entries in `curated_bank` for supersession matching.
+    fn list_existing<'a>(
+        &'a self,
+        curated_bank: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<ExistingCuratedSummary>, RegularizerError>>;
+
+    /// Persist a validated entry and atomically link `RelType::Supersedes` when requested.
+    fn upsert_and_supersede<'a>(
+        &'a self,
+        write: &'a CuratedWrite,
+    ) -> BoxFuture<'a, Result<CuratedWriteOutcome, RegularizerError>>;
+}
+
+/// Direct `PgMemoryStore` sink used in integration tests and local Postgres evaluations.
+pub struct PgStoreSink {
+    store: PgMemoryStore,
+    principal: String,
+    embed_fn: Arc<dyn Fn(&str) -> Vec<f32> + Send + Sync>,
+}
+
+impl PgStoreSink {
+    /// Construct a direct Postgres sink with an explicit embedding function.
+    pub fn new<F>(store: PgMemoryStore, principal: impl Into<String>, embed_fn: F) -> Self
+    where
+        F: Fn(&str) -> Vec<f32> + Send + Sync + 'static,
+    {
+        Self {
+            store,
+            principal: principal.into(),
+            embed_fn: Arc::new(embed_fn),
+        }
+    }
+
+    fn caller_for(&self, curated_bank: &str, trust: TrustTier, run_id: &str) -> CallerIdentity {
+        // Hard fail-safe: sink never elevates a regularizer caller to Authoritative.
+        let safe_trust = if trust == TrustTier::Authoritative {
+            TrustTier::Inferred
+        } else {
+            trust
+        };
+        CallerIdentity {
+            principal: self.principal.clone(),
+            role: "regularizer".to_owned(),
+            trust_stamp: safe_trust,
+            run_id: Some(run_id.to_owned()),
+            mounts: vec![BankMount {
+                bank: curated_bank.to_owned(),
+                mode: MountMode::Rw,
+            }],
+        }
+    }
+}
+
+impl CuratedSink for PgStoreSink {
+    fn list_existing<'a>(
+        &'a self,
+        curated_bank: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<ExistingCuratedSummary>, RegularizerError>> {
+        Box::pin(async move {
+            let caller = self.caller_for(curated_bank, TrustTier::Inferred, "regularizer-list");
+            let entries = self
+                .store
+                .list_bank_entries(&caller, "regularizer-list", curated_bank, false, 500)
+                .await?;
+            Ok(entries
+                .into_iter()
+                .map(|entry| ExistingCuratedSummary {
+                    key: entry.key,
+                    value: entry.value,
+                    kind: entry.kind,
+                })
+                .collect())
+        })
+    }
+
+    fn upsert_and_supersede<'a>(
+        &'a self,
+        write: &'a CuratedWrite,
+    ) -> BoxFuture<'a, Result<CuratedWriteOutcome, RegularizerError>> {
+        Box::pin(async move {
+            let caller =
+                self.caller_for(&write.bank, write.effective_trust, &write.source_run_id);
+            let trace_id = format!("reg-{}", uuid::Uuid::new_v4().simple());
+            let embed_input = format!("{} {}", write.key, write.value);
+            let embedding = (self.embed_fn)(&embed_input);
+
+            let metadata = json!({
+                "source_run_id": write.source_run_id,
+                "evidence_quote": write.evidence_quote,
+                "derived_from_trust": write.derived_from_trust.as_str(),
+                "regularizer_model": write.regularizer_model,
+            });
+
+            let remembered = self
+                .store
+                .remember(
+                    &caller,
+                    &trace_id,
+                    &RememberRequest {
+                        run_id: Some(write.source_run_id.clone()),
+                        bank: write.bank.clone(),
+                        key: write.key.clone(),
+                        value: write.value.clone(),
+                        kind: write.kind,
+                        source: write.source.clone(),
+                        revision: write.revision.clone(),
+                        metadata: Some(metadata),
+                        valid_from: None,
+                        valid_to: None,
+                        superseded_by: None,
+                    },
+                    &embedding,
+                )
+                .await?;
+
+            let mut superseded = false;
+            if let Some(old_key) = write.supersedes.as_deref()
+                && old_key != write.key
+            {
+                let old_exists = self
+                    .store
+                    .recall(
+                        &caller,
+                        &trace_id,
+                        &RecallRequest {
+                            run_id: Some(write.source_run_id.clone()),
+                            key: Some(old_key.to_owned()),
+                            query: None,
+                            banks: Some(vec![write.bank.clone()]),
+                            kinds: None,
+                            min_trust: Some(TrustTier::Untrusted),
+                            mode: RecallMode::Lexical,
+                            expand_hops: 0,
+                            include_expired: false,
+                            include_superseded: false,
+                            limit: 1,
+                        },
+                        None,
+                    )
+                    .await?
+                    .found;
+
+                if old_exists {
+                    self.store
+                        .link(
+                            &caller,
+                            &trace_id,
+                            &LinkRequest {
+                                run_id: Some(write.source_run_id.clone()),
+                                bank: write.bank.clone(),
+                                from_key: write.key.clone(),
+                                rel_type: RelType::Supersedes,
+                                to_bank: write.bank.clone(),
+                                to_key: old_key.to_owned(),
+                                source: write.source.clone(),
+                                revision: write.revision.clone(),
+                            },
+                        )
+                        .await?;
+                    superseded = true;
+                }
+            }
+
+            Ok(CuratedWriteOutcome {
+                stamped_trust: remembered.trust_tier,
+                superseded,
+            })
+        })
+    }
+}

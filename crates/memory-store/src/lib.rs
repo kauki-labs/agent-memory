@@ -80,6 +80,32 @@ pub struct MetricRecord {
     pub bank_id: Option<String>,
 }
 
+/// Snapshot row returned by `list_bank_entries` for offline Tier 2 -> Tier 3 regularization.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExportedEntry {
+    /// Bank identifier.
+    pub bank: String,
+    /// Entry key within `bank`.
+    pub key: String,
+    /// Entry content body.
+    pub value: String,
+    /// Typed entry classification.
+    pub kind: EntryKind,
+    /// Provenance source pointer.
+    pub source: String,
+    /// Source content revision.
+    pub revision: String,
+    /// Server-stamped trust tier.
+    pub trust_tier: TrustTier,
+    /// Originating run identifier.
+    pub run_id: String,
+    /// Entry creation timestamp.
+    pub created_at: DateTime<Utc>,
+    /// Optional superseding entry key within the same bank.
+    #[serde(default)]
+    pub superseded_by: Option<String>,
+}
+
 /// PostgreSQL + `pgvector` implementation of the Memory Seam v2 storage backend.
 #[derive(Debug, Clone)]
 pub struct PgMemoryStore {
@@ -738,12 +764,13 @@ impl PgMemoryStore {
             });
         }
 
+        let mut tx = self.pool.begin().await?;
         let exists: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM entries WHERE bank_id = $1 AND key = $2)",
         )
         .bind(&req.bank)
         .bind(&req.from_key)
-        .fetch_one(&self.pool)
+        .fetch_one(&mut *tx)
         .await?;
         if !exists {
             return Err(MemoryStoreError::NotFound {
@@ -768,8 +795,30 @@ impl PgMemoryStore {
         .bind(&req.to_key)
         .bind(&req.source)
         .bind(&req.revision)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+
+        // Atomically mark the superseded entry when both endpoints live in the caller's rw bank.
+        if req.rel_type == RelType::Supersedes
+            && req.bank == req.to_bank
+            && req.from_key != req.to_key
+        {
+            sqlx::query(
+                r#"
+                UPDATE entries
+                SET superseded_by = $1, updated_at = now()
+                WHERE bank_id = $2
+                  AND key = $3
+                  AND superseded_by IS NULL
+                "#,
+            )
+            .bind(&req.from_key)
+            .bind(&req.to_bank)
+            .bind(&req.to_key)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
 
         self.record_audit(
             trace_id,
@@ -801,6 +850,97 @@ impl PgMemoryStore {
             to_bank: req.to_bank.clone(),
             to_key: req.to_key.clone(),
         })
+    }
+
+    /// List non-expired entries in one mounted `ro`/`rw` bank for offline regularization.
+    pub async fn list_bank_entries(
+        &self,
+        caller: &CallerIdentity,
+        trace_id: &str,
+        bank: &str,
+        include_superseded: bool,
+        limit: usize,
+    ) -> Result<Vec<ExportedEntry>, MemoryStoreError> {
+        validate_bank_id(bank)?;
+        let run_id = caller.run_id.as_deref().unwrap_or("default");
+        if !caller.can_read(bank) {
+            self.record_refusal(
+                trace_id,
+                "list-entries",
+                caller,
+                run_id,
+                Some(bank),
+                None,
+                None,
+            )
+            .await?;
+            return Err(MemoryStoreError::AccessDenied {
+                bank: bank.to_owned(),
+                op: "list-entries",
+            });
+        }
+
+        let bounded = i64::try_from(limit.clamp(1, 500)).unwrap_or(500);
+        let rows = sqlx::query(
+            r#"
+            SELECT bank_id, key, value, kind, source, revision,
+                   trust_tier, run_id, created_at, superseded_by
+            FROM entries
+            WHERE bank_id = $1
+              AND (valid_to IS NULL OR valid_to > now())
+              AND ($2::boolean OR superseded_by IS NULL)
+            ORDER BY created_at ASC, key ASC
+            LIMIT $3
+            "#,
+        )
+        .bind(bank)
+        .bind(include_superseded)
+        .bind(bounded)
+        .fetch_all(&self.pool)
+        .await?;
+
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let kind_raw: String = row.try_get("kind")?;
+            let trust_raw: String = row.try_get("trust_tier")?;
+            out.push(ExportedEntry {
+                bank: row.try_get("bank_id")?,
+                key: row.try_get("key")?,
+                value: row.try_get("value")?,
+                kind: parse_entry_kind(&kind_raw)?,
+                source: row.try_get("source")?,
+                revision: row.try_get("revision")?,
+                trust_tier: parse_trust_tier(&trust_raw)?,
+                run_id: row.try_get("run_id")?,
+                created_at: row.try_get("created_at")?,
+                superseded_by: row.try_get("superseded_by")?,
+            });
+        }
+
+        self.record_audit(
+            trace_id,
+            "list-entries",
+            caller,
+            run_id,
+            Some(bank),
+            "ok",
+            None,
+            None,
+            None,
+            &[],
+        )
+        .await?;
+        self.record_metric(
+            "memory-ops",
+            1.0,
+            "list-entries",
+            &caller.role,
+            run_id,
+            Some(bank),
+        )
+        .await?;
+
+        Ok(out)
     }
 
     /// Return inspectable audit records for `run_id`.

@@ -33,10 +33,26 @@ static SECRET_RULES: LazyLock<Vec<SecretRule>> = LazyLock::new(|| {
         .collect()
 });
 
+static PEM_BLOCK_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)",
+    )
+    .expect("static pem block regex must compile")
+});
+
 static AUTH_HEADER_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\bauthorization:[ \t]*(?:bearer|basic)[ \t]+(\S+)")
+    Regex::new(r"(?i)\b(authorization:[ \t]*(?:bearer|basic)[ \t]+)(\S+)")
         .expect("static auth header regex must compile")
 });
+
+/// Outcome of deterministic pre-LLM secret redaction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RedactionResult {
+    /// Text with every matched secret replaced by `[REDACTED:<kind>]`.
+    pub text: String,
+    /// Rule kinds matched and redacted (without echoing any secret bytes).
+    pub redacted_kinds: Vec<&'static str>,
+}
 
 fn is_auth_doc_placeholder(raw_token: &str) -> bool {
     let trimmed = raw_token.trim_matches(|c: char| matches!(c, '`' | '"' | '\'' | ')' | ',' | ';'));
@@ -59,7 +75,7 @@ pub fn reject_secrets(text: &str) -> Result<(), MemoryStoreError> {
         }
     }
     for cap in AUTH_HEADER_RE.captures_iter(text) {
-        if let Some(tok) = cap.get(1)
+        if let Some(tok) = cap.get(2)
             && !is_auth_doc_placeholder(tok.as_str())
         {
             return Err(MemoryStoreError::SecretDetected {
@@ -68,6 +84,75 @@ pub fn reject_secrets(text: &str) -> Result<(), MemoryStoreError> {
         }
     }
     Ok(())
+}
+
+/// Deterministically redact all matched secrets before text crosses an external LLM boundary.
+///
+/// Redacts full PEM private key blocks (header + body + footer), all pattern rules in
+/// `SECRET_RULES`, and non-placeholder `Authorization: Bearer|Basic` credentials.
+#[must_use]
+pub fn redact_secrets(text: &str) -> RedactionResult {
+    let mut redacted_kinds = Vec::new();
+    let mut current = text.to_owned();
+
+    // Strip complete PEM private key blocks first so key material lines never survive.
+    if PEM_BLOCK_RE.is_match(&current) {
+        let count = PEM_BLOCK_RE.find_iter(&current).count();
+        for _ in 0..count {
+            redacted_kinds.push("pem-private-key");
+        }
+        current = PEM_BLOCK_RE
+            .replace_all(&current, "[REDACTED:pem-private-key]")
+            .into_owned();
+    }
+
+    for rule in SECRET_RULES.iter() {
+        if rule.kind == "pem-private-key" {
+            continue;
+        }
+        let count = rule.pattern.find_iter(&current).count();
+        if count > 0 {
+            for _ in 0..count {
+                redacted_kinds.push(rule.kind);
+            }
+            let replacement = format!("[REDACTED:{}]", rule.kind);
+            current = rule
+                .pattern
+                .replace_all(&current, replacement.as_str())
+                .into_owned();
+        }
+    }
+
+    let mut auth_out = String::with_capacity(current.len());
+    let mut last_end = 0;
+    for cap in AUTH_HEADER_RE.captures_iter(&current) {
+        let Some(full) = cap.get(0) else {
+            continue;
+        };
+        let Some(prefix) = cap.get(1) else {
+            continue;
+        };
+        let Some(tok) = cap.get(2) else {
+            continue;
+        };
+        if is_auth_doc_placeholder(tok.as_str()) {
+            continue;
+        }
+        auth_out.push_str(&current[last_end..full.start()]);
+        auth_out.push_str(prefix.as_str());
+        auth_out.push_str("[REDACTED:http-authorization-header]");
+        redacted_kinds.push("http-authorization-header");
+        last_end = full.end();
+    }
+    if last_end > 0 {
+        auth_out.push_str(&current[last_end..]);
+        current = auth_out;
+    }
+
+    RedactionResult {
+        text: current,
+        redacted_kinds,
+    }
 }
 
 #[cfg(test)]
@@ -104,5 +189,29 @@ mod tests {
         ] {
             reject_secrets(doc).expect("documentation placeholder must not false-positive");
         }
+    }
+
+    #[test]
+    fn scrubber_should_redact_all_secret_classes_and_pass_reject_check() {
+        let gh_pat = format!("ghp_{}", "a1b2c3d4e5f6g7h8i9j0");
+        let ant_key = format!("sk-ant-{}", "x1y2z3w4v5u6t7s8r9q0");
+        let aws_key = format!("AKIA{}", "0123456789ABCDEF");
+        let pem = "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcw\n-----END PRIVATE KEY-----";
+        let payload = format!(
+            "run trace: gh={gh_pat} ant={ant_key} aws={aws_key} hdr=Authorization: Bearer rawsecret999 key=\n{pem}\ndone"
+        );
+
+        let result = redact_secrets(&payload);
+        assert!(result.redacted_kinds.contains(&"github-token"));
+        assert!(result.redacted_kinds.contains(&"anthropic-api-key"));
+        assert!(result.redacted_kinds.contains(&"aws-access-key"));
+        assert!(result.redacted_kinds.contains(&"http-authorization-header"));
+        assert!(result.redacted_kinds.contains(&"pem-private-key"));
+        assert!(!result.text.contains(&gh_pat));
+        assert!(!result.text.contains(&ant_key));
+        assert!(!result.text.contains(&aws_key));
+        assert!(!result.text.contains("rawsecret999"));
+        assert!(!result.text.contains("MIIEvQIBADANBgkqhkiG9w0"));
+        reject_secrets(&result.text).expect("redacted text must pass secret rejection");
     }
 }
