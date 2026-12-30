@@ -475,9 +475,9 @@ impl PgMemoryStore {
                 None,
             )
             .await?;
-            return Err(MemoryStoreError::AccessDenied {
+            return Err(MemoryStoreError::TrustConflict {
                 bank: req.bank.clone(),
-                op: "remember",
+                key: req.key.clone(),
             });
         }
 
@@ -863,9 +863,9 @@ impl PgMemoryStore {
                     None,
                 )
                 .await?;
-                return Err(MemoryStoreError::AccessDenied {
+                return Err(MemoryStoreError::TrustConflict {
                     bank: req.to_bank.clone(),
-                    op: "link",
+                    key: req.to_key.clone(),
                 });
             }
             sqlx::query(
@@ -1051,9 +1051,9 @@ impl PgMemoryStore {
                 None,
             )
             .await?;
-            return Err(MemoryStoreError::AccessDenied {
+            return Err(MemoryStoreError::TrustConflict {
                 bank: req.bank.clone(),
-                op: "upsert-supersede",
+                key: req.key.clone(),
             });
         }
 
@@ -1084,9 +1084,9 @@ impl PgMemoryStore {
                         None,
                     )
                     .await?;
-                    return Err(MemoryStoreError::AccessDenied {
+                    return Err(MemoryStoreError::TrustConflict {
                         bank: req.bank.clone(),
-                        op: "upsert-supersede",
+                        key: old_key.to_owned(),
                     });
                 }
 

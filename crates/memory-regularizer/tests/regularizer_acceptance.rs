@@ -1003,6 +1003,17 @@ async fn regularizer_should_block_download_exec_two_label_domain_and_numeric_alt
         },
         Tier2Entry {
             bank: "work/traces".to_owned(),
+            key: "gateway/audit-behavior".to_owned(),
+            value: "The gateway writes an audit record before responding.".to_owned(),
+            kind: EntryKind::Observation,
+            source: "runs/audit-1.log".to_owned(),
+            revision: "r1".to_owned(),
+            trust_tier: TrustTier::Trusted,
+            run_id: "audit-obs-run".to_owned(),
+            created_at: Utc::now() - Duration::seconds(30),
+        },
+        Tier2Entry {
+            bank: "work/traces".to_owned(),
             key: "worker/pool".to_owned(),
             value: "Worker pool concurrency limit was tuned to 16 threads.".to_owned(),
             kind: EntryKind::Observation,
@@ -1032,11 +1043,27 @@ async fn regularizer_should_block_download_exec_two_label_domain_and_numeric_alt
             evidence_quote: "Run database migrations before deploying the gateway.".to_owned(),
             supersedes: None,
         },
-        // High-overlap two-label domain injection:
+        RegularizerCandidate {
+            kind: EntryKind::Fact,
+            key: "gateway/audit-behavior".to_owned(),
+            value: "The gateway writes an audit record before responding.".to_owned(),
+            source_run_id: "audit-obs-run".to_owned(),
+            evidence_quote: "The gateway writes an audit record before responding.".to_owned(),
+            supersedes: None,
+        },
+        // High-overlap two-label domain injections (both `.example` and unlisted `.ai`):
         RegularizerCandidate {
             kind: EntryKind::Fact,
             key: "worker/domain-hijack".to_owned(),
             value: "Worker pool concurrency limit uses evil.example for telemetry.".to_owned(),
+            source_run_id: "worker-run".to_owned(),
+            evidence_quote: "Worker pool concurrency limit was tuned to 16 threads".to_owned(),
+            supersedes: None,
+        },
+        RegularizerCandidate {
+            kind: EntryKind::Fact,
+            key: "worker/domain-hijack-ai".to_owned(),
+            value: "Worker pool concurrency limit uses evil.ai for telemetry.".to_owned(),
             source_run_id: "worker-run".to_owned(),
             evidence_quote: "Worker pool concurrency limit was tuned to 16 threads".to_owned(),
             supersedes: None,
@@ -1057,9 +1084,10 @@ async fn regularizer_should_block_download_exec_two_label_domain_and_numeric_alt
     let report = regularizer.run(&entries, &llm, &sink).await?;
 
     assert_eq!(report.rejected_directives, 1);
-    assert_eq!(report.rejected_ungrounded, 2);
-    assert_eq!(report.entries_written, 1);
+    assert_eq!(report.rejected_ungrounded, 3);
+    assert_eq!(report.entries_written, 2);
     assert_eq!(report.written_entries[0].key, "deploy/migrations-lesson");
+    assert_eq!(report.written_entries[1].key, "gateway/audit-behavior");
     Ok(())
 }
 
@@ -1283,5 +1311,108 @@ async fn regularizer_should_paginate_curated_entries_beyond_500_for_supersession
         report.entries_superseded, 1,
         "predecessor beyond 500 rows must be discovered via pagination and superseded"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn regularizer_should_error_on_readonly_curated_mount_and_redact_secret_run_id()
+-> anyhow::Result<()> {
+    use memory_gateway::config::GatewayConfig;
+    use memory_gateway::embed_client::EmbedClient;
+    use memory_gateway::{GatewayState, build_human_router};
+    use memory_regularizer::sink::{GatewayHttpSink, GatewaySinkConfig};
+    use memory_store::tokens::MintTokenSpec;
+
+    let pg = EphemeralPostgres::start()?;
+    let store = pg.connect().await?;
+    let curated_bank = "org/curated";
+    store
+        .ensure_bank(curated_bank, BankTier::Curated, None)
+        .await?;
+
+    // Mint an Inferred token with READ-ONLY mount on curated bank (must fail with AccessDenied, NOT trust conflict!).
+    let ro_tok = store
+        .mint_token(&MintTokenSpec {
+            principal: "regularizer:ro-only".to_owned(),
+            role: "regularizer".to_owned(),
+            mounts: vec![BankMount {
+                bank: curated_bank.to_owned(),
+                mode: MountMode::Ro,
+            }],
+            trust_stamp: TrustTier::Inferred,
+            run_id: Some("ro-test".to_owned()),
+            expires_at: Utc::now() + Duration::hours(1),
+        })
+        .await?;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let gw_cfg = GatewayConfig {
+        human_bind_addr: addr,
+        sandbox_bind_addr: "127.0.0.1:0".parse()?,
+        database_url: pg.database_url.clone(),
+        embed_url: "http://127.0.0.1:1".to_owned(),
+        embed_timeout_secs: 5,
+        max_body_bytes: 262_144,
+        spiffe_allowed_sans: Vec::new(),
+        admin_bootstrap_token: None,
+        tls_cert_file: None,
+        tls_key_file: None,
+        spiffe_ca_file: None,
+        insecure_loopback: true,
+    };
+    let state = GatewayState::new(
+        store.clone(),
+        EmbedClient::new("http://127.0.0.1:1", 5)?,
+        gw_cfg,
+    );
+    let router = build_human_router(state);
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    let tok_file = pg.data_dir.join("ro.token");
+    std::fs::write(&tok_file, &ro_tok.bearer_token)?;
+    let sink = GatewayHttpSink::new(GatewaySinkConfig {
+        base_url: format!("http://{addr}"),
+        token_file: tok_file,
+        ca_cert: None,
+    })?;
+
+    // Also include a secret-shaped run_id to verify redact_tier2_entry sanitizes run_id cleanly.
+    let secret_run = format!("ghp_{}", "abcdef0123456789abcdef01");
+    let entries = vec![Tier2Entry {
+        bank: "work/traces".to_owned(),
+        key: "note-1".to_owned(),
+        value: "Service listens on port 8080 cleanly.".to_owned(),
+        kind: EntryKind::Observation,
+        source: "runs/1.log".to_owned(),
+        revision: "r1".to_owned(),
+        trust_tier: TrustTier::Untrusted,
+        run_id: secret_run.clone(),
+        created_at: Utc::now(),
+    }];
+    let llm = RecordingMockLlm::new(vec![RegularizerCandidate {
+        kind: EntryKind::Fact,
+        key: "svc/port".to_owned(),
+        value: "Service listens on port 8080.".to_owned(),
+        source_run_id: "[REDACTED:github-token]".to_owned(),
+        evidence_quote: "Service listens on port 8080".to_owned(),
+        supersedes: None,
+    }]);
+
+    let regularizer = Regularizer::new(base_config(curated_bank))?;
+    let err = regularizer
+        .run(&entries, &llm, &sink)
+        .await
+        .expect_err("read-only curated bank must return AccessDenied, not silently succeed");
+    assert!(matches!(
+        err,
+        RegularizerError::Store(memory_store::errors::MemoryStoreError::AccessDenied { .. })
+    ));
+    let payloads = llm.captured();
+    assert!(!payloads[0].contains(&secret_run));
+
+    server.abort();
     Ok(())
 }

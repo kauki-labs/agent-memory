@@ -413,6 +413,7 @@ impl GatewayState {
                 if matches!(
                     err,
                     memory_store::errors::MemoryStoreError::AccessDenied { .. }
+                        | memory_store::errors::MemoryStoreError::TrustConflict { .. }
                 ) {
                     self.metrics.record_refusal("remember");
                 }
@@ -469,6 +470,7 @@ impl GatewayState {
                 if matches!(
                     err,
                     memory_store::errors::MemoryStoreError::AccessDenied { .. }
+                        | memory_store::errors::MemoryStoreError::TrustConflict { .. }
                 ) {
                     self.metrics.record_refusal("upsert-supersede");
                 }
@@ -510,6 +512,7 @@ impl GatewayState {
             if matches!(
                 err,
                 memory_store::errors::MemoryStoreError::AccessDenied { .. }
+                    | memory_store::errors::MemoryStoreError::TrustConflict { .. }
             ) {
                 self.metrics.record_refusal("link");
             }

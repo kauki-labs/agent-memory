@@ -10,6 +10,7 @@ use memory_proto::{
 use memory_store::{ExportedEntry, PgMemoryStore, UpsertSupersedeResponse};
 use serde::Deserialize;
 use serde_json::json;
+use sha2::{Digest, Sha256};
 
 use crate::errors::RegularizerError;
 use crate::llm::{BoxFuture, validate_endpoint_url};
@@ -213,12 +214,12 @@ struct ListEntriesResponse {
     entries: Vec<ExportedEntry>,
 }
 
-/// Remote HTTP sink speaking `/v2/entries`, `/v2/remember`, and `/v2/link` to `memory-gateway`.
+/// Remote HTTP sink speaking `/v2/entries` and `/v2/upsert-supersede` to `memory-gateway`.
 pub struct GatewayHttpSink {
     base_url: String,
     token_file: PathBuf,
     http: reqwest::Client,
-    cached_token_trust: Mutex<Option<TrustTier>>,
+    cached_token_trust: Mutex<Option<([u8; 32], TrustTier)>>,
 }
 
 impl GatewayHttpSink {
@@ -252,10 +253,12 @@ impl GatewayHttpSink {
     }
 
     async fn resolve_token_trust(&self, token: &str) -> Result<TrustTier, RegularizerError> {
+        let token_hash: [u8; 32] = Sha256::digest(token.as_bytes()).into();
         if let Ok(guard) = self.cached_token_trust.lock()
-            && let Some(cached) = *guard
+            && let Some((cached_hash, cached_trust)) = *guard
+            && cached_hash == token_hash
         {
-            return Ok(cached);
+            return Ok(cached_trust);
         }
         let whoami_resp = self
             .http
@@ -282,7 +285,7 @@ impl GatewayHttpSink {
                     reason: format!("decode pre-flight /v2/banks response: {err}"),
                 })?;
         if let Ok(mut guard) = self.cached_token_trust.lock() {
-            *guard = Some(identity.trust_stamp);
+            *guard = Some((token_hash, identity.trust_stamp));
         }
         Ok(identity.trust_stamp)
     }
@@ -468,6 +471,14 @@ impl CuratedSink for GatewayHttpSink {
                     reason: format!("upsert-supersede failed: {err}"),
                 })?;
             let status = resp.status();
+            if status == reqwest::StatusCode::CONFLICT {
+                return Err(RegularizerError::Store(
+                    memory_store::errors::MemoryStoreError::TrustConflict {
+                        bank: write.bank.clone(),
+                        key: write.key.clone(),
+                    },
+                ));
+            }
             if status == reqwest::StatusCode::FORBIDDEN {
                 return Err(RegularizerError::Store(
                     memory_store::errors::MemoryStoreError::AccessDenied {
@@ -488,11 +499,13 @@ impl CuratedSink for GatewayHttpSink {
                     reason: format!("decode /v2/upsert-supersede response: {err}"),
                 })?;
 
-            // Fail closed if the gateway token was misconfigured with Authoritative trust.
-            if outcome.trust_tier == TrustTier::Authoritative {
+            // Fail closed if the gateway ever stamps a tier above write.effective_trust.
+            if outcome.trust_tier == TrustTier::Authoritative
+                || outcome.trust_tier > write.effective_trust
+            {
                 return Err(RegularizerError::TrustCeilingExceeded {
-                    requested: TrustTier::Authoritative,
-                    ceiling: TrustTier::Trusted,
+                    requested: outcome.trust_tier,
+                    ceiling: write.effective_trust,
                 });
             }
 

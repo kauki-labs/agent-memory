@@ -178,11 +178,9 @@ impl Regularizer {
                         let outcome = match sink.upsert_and_supersede(&write).await {
                             Ok(outcome) => outcome,
                             Err(RegularizerError::Store(
-                                memory_store::errors::MemoryStoreError::AccessDenied { .. },
+                                memory_store::errors::MemoryStoreError::TrustConflict { .. },
                             )) => {
                                 tracing::warn!(
-                                    key = %candidate.key,
-                                    supersedes = ?candidate.supersedes,
                                     effective_trust = ?effective_trust,
                                     "rejected lower-trust overwrite or supersession of higher-trust entry"
                                 );
@@ -222,37 +220,19 @@ impl Regularizer {
                         });
                     }
                     CandidateCheck::RejectDirective(rule) => {
-                        tracing::warn!(
-                            key = %candidate.key,
-                            source_run_id = %candidate.source_run_id,
-                            rule,
-                            "rejected behavioral directive candidate"
-                        );
+                        tracing::warn!(rule, "rejected behavioral directive candidate");
                         report.rejected_directives += 1;
                     }
                     CandidateCheck::RejectSecret(kind) => {
-                        tracing::warn!(
-                            key = %candidate.key,
-                            source_run_id = %candidate.source_run_id,
-                            kind,
-                            "rejected secret-bearing candidate"
-                        );
+                        tracing::warn!(kind, "rejected secret-bearing candidate");
                         report.rejected_secrets += 1;
                     }
                     CandidateCheck::RejectUngrounded => {
-                        tracing::warn!(
-                            key = %candidate.key,
-                            source_run_id = %candidate.source_run_id,
-                            "rejected ungrounded candidate"
-                        );
+                        tracing::warn!("rejected ungrounded candidate");
                         report.rejected_ungrounded += 1;
                     }
                     CandidateCheck::RejectSchema(reason) => {
-                        tracing::warn!(
-                            key = %candidate.key,
-                            reason,
-                            "rejected schema-invalid candidate"
-                        );
+                        tracing::warn!(reason, "rejected schema-invalid candidate");
                         report.rejected_schema += 1;
                     }
                 }
@@ -390,10 +370,12 @@ fn redact_tier2_entry(entry: &Tier2Entry) -> (Tier2Entry, usize) {
     let val_r = redact_secrets(&entry.value);
     let src_r = redact_secrets(&entry.source);
     let rev_r = redact_secrets(&entry.revision);
+    let run_r = redact_secrets(&entry.run_id);
     let total = key_r.redacted_kinds.len()
         + val_r.redacted_kinds.len()
         + src_r.redacted_kinds.len()
-        + rev_r.redacted_kinds.len();
+        + rev_r.redacted_kinds.len()
+        + run_r.redacted_kinds.len();
     (
         Tier2Entry {
             bank: entry.bank.clone(),
@@ -403,7 +385,7 @@ fn redact_tier2_entry(entry: &Tier2Entry) -> (Tier2Entry, usize) {
             source: src_r.text,
             revision: rev_r.text,
             trust_tier: entry.trust_tier,
-            run_id: entry.run_id.clone(),
+            run_id: run_r.text,
             created_at: entry.created_at,
         },
         total,

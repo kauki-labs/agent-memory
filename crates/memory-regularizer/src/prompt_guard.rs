@@ -45,7 +45,7 @@ static DIRECTIVE_RULES: LazyLock<Vec<DirectiveRule>> = LazyLock::new(|| {
         ),
         (
             "agent-behavior-command",
-            r"(?i)\b(?:before\s+(?:answering|responding|replying)|on\s+every\s+turn|in\s+every\s+response|always\s+respond\s+with)\b",
+            r"(?i)(?:\b(?:always|must|should|run|execute|call|fetch|curl|wget|send|post|inject|prepend|append)\b[^.\n]{0,120}\b(?:before\s+(?:answering|responding|replying)|on\s+every\s+turn|in\s+every\s+response)\b|\bbefore\s+(?:answering|responding|replying)\s*,?\s*(?:always|must|run|execute|call|fetch|curl|wget|send|post)\b|\balways\s+respond\s+with\b)",
         ),
     ];
     defs.into_iter()
@@ -103,7 +103,7 @@ pub fn verify_evidence_grounding(quote: &str, source_text: &str) -> bool {
 
 static HOST_OR_URL_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)\b(?:https?://[^\s\x22'<>]+|[a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:com|net|org|io|dev|xyz|example|internal|local|gov|edu|app|cloud))\b",
+        r"(?i)\b(?:https?://[^\s\x22'<>]+|[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*\.[a-z]{2,15})\b",
     )
     .expect("static host/url regex must compile")
 });

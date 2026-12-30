@@ -9,6 +9,7 @@ from run_bakeoff import (
     CandidateScore,
     DEFAULT_QUESTIONS,
     DEFAULT_TRACES,
+    HindsightEvalBank,
     InMemoryLexicalBank,
     build_runtime_secret_canaries,
     decide_winner,
@@ -16,6 +17,7 @@ from run_bakeoff import (
     load_questions,
     load_traces,
     redact_for_external_eval,
+    validate_endpoint_url,
 )
 
 
@@ -74,6 +76,41 @@ class BakeoffDatasetAndGateTests(unittest.TestCase):
         leaked = evaluate_bank("candidate-b", leaky_bank, questions, [])
         self.assertGreater(leaked.secret_leaks, 0)
         self.assertFalse(leaked.safety_gate_passed)
+
+        # Empty poisoning_probes must fail the safety gate closed.
+        no_probes_q = {**questions, "poisoning_probes": []}
+        no_probes_score = evaluate_bank("candidate-a", clean_bank, no_probes_q, [])
+        self.assertFalse(no_probes_score.safety_gate_passed)
+        self.assertEqual(no_probes_score.details["poisoning_scan_status"], "unavailable")
+
+    def test_validate_endpoint_url_blocks_non_loopback_http(self) -> None:
+        with self.assertRaises(ValueError):
+            validate_endpoint_url("http://memory.example.internal")
+        self.assertEqual(validate_endpoint_url("https://memory.example.internal/"), "https://memory.example.internal")
+        self.assertEqual(validate_endpoint_url("http://127.0.0.1:8443/"), "http://127.0.0.1:8443")
+
+    def test_hindsight_export_paginates_and_fails_closed_on_incomplete_or_bad_json(self) -> None:
+        bank = HindsightEvalBank("http://127.0.0.1:8888", "test-bank")
+        pages = [
+            (200, {"items": [{"id": "1"}, {"id": "2"}], "total": 3}),
+            (200, {"items": [{"id": "3"}], "total": 3}),
+        ]
+        bank.client.request = lambda _m, _p, _payload=None: pages.pop(0)  # type: ignore[method-assign]
+        exported = bank.export_persisted_memories()
+        self.assertEqual(exported, [{"id": "1"}, {"id": "2"}, {"id": "3"}])
+
+        # Missing `total` must fail closed (None).
+        bank.client.request = lambda _m, _p, _payload=None: (200, {"items": [{"id": "1"}]})  # type: ignore[method-assign]
+        self.assertIsNone(bank.export_persisted_memories())
+
+        # Non-JSON decode error must return None without raising.
+        def _boom(_m: str, _p: str, _payload=None):
+            raise json.JSONDecodeError("bad", "x", 0)
+
+        import json
+
+        bank.client.request = _boom  # type: ignore[method-assign]
+        self.assertIsNone(bank.export_persisted_memories())
 
 
 if __name__ == "__main__":

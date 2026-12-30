@@ -18,6 +18,10 @@ pub enum GatewayError {
     #[error("access denied: {0}")]
     AccessDenied(String),
 
+    /// Lower-trust caller attempted to overwrite or supersede a higher-trust entry.
+    #[error("trust conflict: {0}")]
+    TrustConflict(String),
+
     /// Malformed payload, schema violation, or secret detected.
     #[error("invalid input: {0}")]
     InvalidInput(String),
@@ -38,6 +42,7 @@ impl GatewayError {
         match self {
             Self::Unauthenticated(_) => (StatusCode::UNAUTHORIZED, "unauthenticated"),
             Self::AccessDenied(_) => (StatusCode::FORBIDDEN, "access-denied"),
+            Self::TrustConflict(_) => (StatusCode::CONFLICT, "trust-conflict"),
             Self::InvalidInput(_) => (StatusCode::BAD_REQUEST, "invalid-input"),
             Self::NotFound(_) => (StatusCode::NOT_FOUND, "not-found"),
             Self::BackendUnavailable(_) => (StatusCode::SERVICE_UNAVAILABLE, "backend-unavailable"),
@@ -59,6 +64,9 @@ impl From<MemoryStoreError> for GatewayError {
             }
             MemoryStoreError::AccessDenied { bank, op } => Self::AccessDenied(format!(
                 "caller lacks permission for '{op}' on bank '{bank}'"
+            )),
+            MemoryStoreError::TrustConflict { bank, key } => Self::TrustConflict(format!(
+                "lower-trust caller cannot replace higher-trust entry '{bank}:{key}'"
             )),
             MemoryStoreError::Proto(e) => Self::InvalidInput(e.to_string()),
             MemoryStoreError::SecretDetected { kind } => Self::InvalidInput(format!(

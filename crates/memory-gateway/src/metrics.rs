@@ -6,13 +6,17 @@ use std::sync::atomic::{AtomicU64, Ordering};
 #[derive(Debug, Default)]
 pub struct GatewayMetrics {
     ops_list_banks: AtomicU64,
+    ops_list_entries: AtomicU64,
     ops_recall: AtomicU64,
     ops_remember: AtomicU64,
+    ops_upsert_supersede: AtomicU64,
     ops_forget: AtomicU64,
     ops_link: AtomicU64,
     refusals_list_banks: AtomicU64,
+    refusals_list_entries: AtomicU64,
     refusals_recall: AtomicU64,
     refusals_remember: AtomicU64,
+    refusals_upsert_supersede: AtomicU64,
     refusals_forget: AtomicU64,
     refusals_link: AtomicU64,
     refusals_auth: AtomicU64,
@@ -30,11 +34,17 @@ impl GatewayMetrics {
             "list-banks" => {
                 self.ops_list_banks.fetch_add(1, Ordering::Relaxed);
             }
+            "list-entries" => {
+                self.ops_list_entries.fetch_add(1, Ordering::Relaxed);
+            }
             "recall" => {
                 self.ops_recall.fetch_add(1, Ordering::Relaxed);
             }
             "remember" => {
                 self.ops_remember.fetch_add(1, Ordering::Relaxed);
+            }
+            "upsert-supersede" => {
+                self.ops_upsert_supersede.fetch_add(1, Ordering::Relaxed);
             }
             "forget" => {
                 self.ops_forget.fetch_add(1, Ordering::Relaxed);
@@ -52,11 +62,18 @@ impl GatewayMetrics {
             "list-banks" => {
                 self.refusals_list_banks.fetch_add(1, Ordering::Relaxed);
             }
+            "list-entries" => {
+                self.refusals_list_entries.fetch_add(1, Ordering::Relaxed);
+            }
             "recall" => {
                 self.refusals_recall.fetch_add(1, Ordering::Relaxed);
             }
             "remember" => {
                 self.refusals_remember.fetch_add(1, Ordering::Relaxed);
+            }
+            "upsert-supersede" => {
+                self.refusals_upsert_supersede
+                    .fetch_add(1, Ordering::Relaxed);
             }
             "forget" => {
                 self.refusals_forget.fetch_add(1, Ordering::Relaxed);
@@ -108,15 +125,19 @@ impl GatewayMetrics {
                 "# HELP memory_ops_total Total Memory Seam v2 operations processed.\n",
                 "# TYPE memory_ops_total counter\n",
                 "memory_ops_total{{op=\"list-banks\"}} {op_lb}\n",
+                "memory_ops_total{{op=\"list-entries\"}} {op_le}\n",
                 "memory_ops_total{{op=\"recall\"}} {op_rc}\n",
                 "memory_ops_total{{op=\"remember\"}} {op_rm}\n",
+                "memory_ops_total{{op=\"upsert-supersede\"}} {op_us}\n",
                 "memory_ops_total{{op=\"forget\"}} {op_fg}\n",
                 "memory_ops_total{{op=\"link\"}} {op_lk}\n",
                 "# HELP memory_refusals_total Total refused Memory Seam v2 operations.\n",
                 "# TYPE memory_refusals_total counter\n",
                 "memory_refusals_total{{op=\"list-banks\"}} {rf_lb}\n",
+                "memory_refusals_total{{op=\"list-entries\"}} {rf_le}\n",
                 "memory_refusals_total{{op=\"recall\"}} {rf_rc}\n",
                 "memory_refusals_total{{op=\"remember\"}} {rf_rm}\n",
+                "memory_refusals_total{{op=\"upsert-supersede\"}} {rf_us}\n",
                 "memory_refusals_total{{op=\"forget\"}} {rf_fg}\n",
                 "memory_refusals_total{{op=\"link\"}} {rf_lk}\n",
                 "memory_refusals_total{{op=\"auth\"}} {rf_au}\n",
@@ -134,13 +155,17 @@ impl GatewayMetrics {
                 "memory_embed_duration_seconds_count {embed_count}\n",
             ),
             op_lb = self.ops_list_banks.load(Ordering::Relaxed),
+            op_le = self.ops_list_entries.load(Ordering::Relaxed),
             op_rc = self.ops_recall.load(Ordering::Relaxed),
             op_rm = self.ops_remember.load(Ordering::Relaxed),
+            op_us = self.ops_upsert_supersede.load(Ordering::Relaxed),
             op_fg = self.ops_forget.load(Ordering::Relaxed),
             op_lk = self.ops_link.load(Ordering::Relaxed),
             rf_lb = self.refusals_list_banks.load(Ordering::Relaxed),
+            rf_le = self.refusals_list_entries.load(Ordering::Relaxed),
             rf_rc = self.refusals_recall.load(Ordering::Relaxed),
             rf_rm = self.refusals_remember.load(Ordering::Relaxed),
+            rf_us = self.refusals_upsert_supersede.load(Ordering::Relaxed),
             rf_fg = self.refusals_forget.load(Ordering::Relaxed),
             rf_lk = self.refusals_link.load(Ordering::Relaxed),
             rf_au = self.refusals_auth.load(Ordering::Relaxed),
