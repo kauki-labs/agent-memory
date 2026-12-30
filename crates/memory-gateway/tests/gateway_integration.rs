@@ -785,6 +785,94 @@ async fn gateway_should_enforce_spiffe_mtls_allowlist_on_token_minting() -> anyh
     Ok(())
 }
 
+#[tokio::test]
+async fn gateway_should_export_mounted_ro_entries_and_block_unmounted_or_sandbox()
+-> anyhow::Result<()> {
+    let stack = spawn_test_stack().await?;
+    let client = reqwest::Client::new();
+
+    for bank in ["work/traces", "work/secret"] {
+        let resp = client
+            .post(format!("{}/v2/banks", stack.human_url))
+            .bearer_auth(&stack.admin_token)
+            .json(&json!({ "bank": bank, "tier": "working" }))
+            .send()
+            .await?;
+        assert_eq!(resp.status(), reqwest::StatusCode::CREATED);
+    }
+
+    let rw_tok = mint_token(
+        &client,
+        &stack.human_url,
+        &stack.admin_token,
+        "agent:writer",
+        "writer",
+        vec![BankMount {
+            bank: "work/traces".to_owned(),
+            mode: MountMode::Rw,
+        }],
+        TrustTier::Trusted,
+    )
+    .await?;
+
+    let write_resp = client
+        .post(format!("{}/v2/remember", stack.human_url))
+        .bearer_auth(&rw_tok.bearer_token)
+        .json(&json!({
+            "bank": "work/traces",
+            "key": "trace/1",
+            "value": "Worker pool runs 16 threads.",
+            "kind": "observation",
+            "source": "runs/run-1.log",
+            "revision": "r1"
+        }))
+        .send()
+        .await?;
+    assert_eq!(write_resp.status(), reqwest::StatusCode::OK);
+
+    let ro_tok = mint_token(
+        &client,
+        &stack.human_url,
+        &stack.admin_token,
+        "regularizer:ro",
+        "reader",
+        vec![BankMount {
+            bank: "work/traces".to_owned(),
+            mode: MountMode::Ro,
+        }],
+        TrustTier::Inferred,
+    )
+    .await?;
+
+    // 1. Mounted ro bank exports cleanly on :8443.
+    let ok_resp = client
+        .get(format!("{}/v2/entries?bank=work/traces", stack.human_url))
+        .bearer_auth(&ro_tok.bearer_token)
+        .send()
+        .await?;
+    assert_eq!(ok_resp.status(), reqwest::StatusCode::OK);
+    let body: serde_json::Value = ok_resp.json().await?;
+    assert_eq!(body["entries"].as_array().map(Vec::len), Some(1));
+
+    // 2. Unmounted bank is rejected 403.
+    let denied_resp = client
+        .get(format!("{}/v2/entries?bank=work/secret", stack.human_url))
+        .bearer_auth(&ro_tok.bearer_token)
+        .send()
+        .await?;
+    assert_eq!(denied_resp.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // 3. Sandbox listener (:8444) does not compile /v2/entries -> 404.
+    let sandbox_resp = client
+        .get(format!("{}/v2/entries?bank=work/traces", stack.sandbox_url))
+        .bearer_auth(&ro_tok.bearer_token)
+        .send()
+        .await?;
+    assert_eq!(sandbox_resp.status(), reqwest::StatusCode::NOT_FOUND);
+
+    Ok(())
+}
+
 #[test]
 fn gateway_config_should_fail_closed_when_non_loopback_lacks_tls() {
     let cfg = GatewayConfig {

@@ -43,6 +43,7 @@
         let
           memory-gateway = mkWorkspacePackage pkgs "memory-gateway";
           memory-embed = mkWorkspacePackage pkgs "memory-embed";
+          memory-regularizer = mkWorkspacePackage pkgs "memory-regularizer";
           org-memory = mkWorkspacePackage pkgs "memory-cli";
           bge-small-en-v1-5 = import ./nix/bge-small-en-v1.5.nix { inherit pkgs; };
         in
@@ -50,6 +51,7 @@
           inherit
             memory-gateway
             memory-embed
+            memory-regularizer
             org-memory
             bge-small-en-v1-5
             ;

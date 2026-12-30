@@ -1801,6 +1801,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "memory-regularizer"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "chrono",
+ "clap",
+ "memory-gateway",
+ "memory-proto",
+ "memory-store",
+ "regex",
+ "reqwest",
+ "rstest",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "sqlx",
+ "thiserror 2.0.27",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
 name = "memory-store"
 version = "0.1.0"
 dependencies = [

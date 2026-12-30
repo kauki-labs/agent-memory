@@ -37,6 +37,16 @@ pub enum MemoryStoreError {
         /// Attempted operation name.
         op: &'static str,
     },
+    /// Lower-trust caller attempted to overwrite or supersede a higher-trust entry.
+    #[error(
+        "trust conflict for '{bank}:{key}': lower-trust caller cannot replace higher-trust entry"
+    )]
+    TrustConflict {
+        /// Target bank identifier.
+        bank: String,
+        /// Protected entry key.
+        key: String,
+    },
     /// Referenced bank or source entry does not exist.
     #[error("{entity} '{id}' not found")]
     NotFound {
@@ -68,7 +78,7 @@ impl MemoryStoreError {
             | Self::SecretDetected { .. }
             | Self::EmbeddingDimensionMismatch { .. } => PortErrorCode::InvalidInput,
             Self::Unauthenticated { .. } => PortErrorCode::Unauthenticated,
-            Self::AccessDenied { .. } => PortErrorCode::AccessDenied,
+            Self::AccessDenied { .. } | Self::TrustConflict { .. } => PortErrorCode::AccessDenied,
             Self::NotFound { .. } => PortErrorCode::NotFound,
             Self::Database(_) | Self::Migration(_) | Self::Serialization(_) | Self::RngFailure => {
                 PortErrorCode::BackendUnavailable
