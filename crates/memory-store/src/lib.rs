@@ -121,6 +121,13 @@ pub struct UpsertSupersedeResponse {
     pub trust_tier: TrustTier,
     /// True when the requested prior key existed and was linked + marked `superseded_by`.
     pub superseded: bool,
+    /// True when the written entry is active (`superseded_by IS NULL`) after the transaction commits.
+    #[serde(default = "default_active_true")]
+    pub active: bool,
+}
+
+const fn default_active_true() -> bool {
+    true
 }
 
 /// PostgreSQL + `pgvector` implementation of the Memory Seam v2 storage backend.
@@ -995,7 +1002,7 @@ impl PgMemoryStore {
         let vec = Vector::from(embedding.to_vec());
 
         // Atomic trust-monotonic upsert: lower-trust caller cannot overwrite higher-trust entry.
-        let upsert = sqlx::query(
+        let active_after_upsert: Option<bool> = sqlx::query_scalar(
             r#"
             INSERT INTO entries (
                 bank_id, key, value, kind, source, revision,
@@ -1019,6 +1026,7 @@ impl PgMemoryStore {
                 embedding = EXCLUDED.embedding,
                 updated_at = now()
             WHERE entries.trust_rank <= EXCLUDED.trust_rank
+            RETURNING (superseded_by IS NULL)
             "#,
         )
         .bind(&req.bank)
@@ -1036,10 +1044,10 @@ impl PgMemoryStore {
         .bind(valid_to)
         .bind(&req.superseded_by)
         .bind(vec)
-        .execute(&mut *tx)
+        .fetch_optional(&mut *tx)
         .await?;
 
-        if upsert.rows_affected() == 0 {
+        let Some(mut active) = active_after_upsert else {
             drop(tx);
             self.record_refusal(
                 trace_id,
@@ -1055,7 +1063,7 @@ impl PgMemoryStore {
                 bank: req.bank.clone(),
                 key: req.key.clone(),
             });
-        }
+        };
 
         let mut superseded = false;
         if let Some(old_key) = supersedes_key
@@ -1126,6 +1134,22 @@ impl PgMemoryStore {
                 .execute(&mut *tx)
                 .await?;
                 superseded = marked.rows_affected() > 0;
+                // Explicit reversion/replacement reactivates the replacement key in the same tx
+                // so replacing an active predecessor never leaves both keys marked superseded.
+                if superseded && !active {
+                    sqlx::query(
+                        r#"
+                        UPDATE entries
+                        SET superseded_by = NULL, updated_at = now()
+                        WHERE bank_id = $1 AND key = $2
+                        "#,
+                    )
+                    .bind(&req.bank)
+                    .bind(&req.key)
+                    .execute(&mut *tx)
+                    .await?;
+                    active = true;
+                }
             }
         }
 
@@ -1161,6 +1185,7 @@ impl PgMemoryStore {
             revision: req.revision.clone(),
             trust_tier,
             superseded,
+            active,
         })
     }
 

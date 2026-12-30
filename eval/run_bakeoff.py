@@ -271,10 +271,32 @@ class HindsightEvalBank:
         self.bank_id = bank_id
 
     def retain_scrubbed_traces(self, traces: list[dict[str, Any]]) -> None:
+        reserved_runs = {
+            str(e["run_id"])
+            for e in traces
+            if redact_for_external_eval(str(e["run_id"])) == str(e["run_id"])
+        }
+        run_aliases: dict[str, str] = {}
+        next_alias = 1
+
+        def alias_run_id(raw: str) -> str:
+            nonlocal next_alias
+            if redact_for_external_eval(raw) == raw:
+                return raw
+            if raw in run_aliases:
+                return run_aliases[raw]
+            while True:
+                cand = f"redacted-run-{next_alias:04d}"
+                next_alias += 1
+                if cand not in reserved_runs:
+                    reserved_runs.add(cand)
+                    run_aliases[raw] = cand
+                    return cand
+
         items = []
         for entry in traces:
             clean_val = redact_for_external_eval(entry["value"])
-            clean_run_id = redact_for_external_eval(str(entry["run_id"]))
+            clean_run_id = alias_run_id(str(entry["run_id"]))
             clean_key = redact_for_external_eval(str(entry["key"]))
             items.append(
                 {

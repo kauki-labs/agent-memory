@@ -8,7 +8,7 @@ pub mod prompt_guard;
 pub mod schema;
 pub mod sink;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use memory_proto::config::ProtocolLimits;
 use memory_proto::{EntryKind, TrustTier};
@@ -95,12 +95,28 @@ impl Regularizer {
         ordered.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.key.cmp(&b.key)));
 
         // Pre-LLM deterministic secret redaction across every field before any prompt is built.
-        // Assign distinct opaque aliases to distinct secret-bearing run_ids so unrelated runs
-        // never collapse into the same run_index bucket.
+        // Reserve all unchanged run_ids first so allocated opaque aliases never collide with literal run_ids.
+        let mut reserved_run_ids: HashSet<String> = ordered
+            .iter()
+            .filter_map(|entry| {
+                let run_r = redact_secrets(&entry.run_id);
+                if run_r.redacted_kinds.is_empty() {
+                    Some(run_r.text)
+                } else {
+                    None
+                }
+            })
+            .collect();
         let mut scrubbed = Vec::with_capacity(ordered.len());
         let mut redacted_run_aliases: HashMap<String, String> = HashMap::new();
+        let mut next_alias_idx = 1usize;
         for entry in ordered {
-            let (clean_entry, count) = redact_tier2_entry(&entry, &mut redacted_run_aliases);
+            let (clean_entry, count) = redact_tier2_entry(
+                &entry,
+                &mut redacted_run_aliases,
+                &mut reserved_run_ids,
+                &mut next_alias_idx,
+            );
             report.secrets_redacted += count;
             scrubbed.push(clean_entry);
         }
@@ -206,11 +222,13 @@ impl Regularizer {
                             existing.retain(|item| item.key != old_key);
                         }
                         existing.retain(|item| item.key != candidate.key);
-                        existing.push(ExistingCuratedSummary {
-                            key: candidate.key.clone(),
-                            value: candidate.value.clone(),
-                            kind: candidate.kind,
-                        });
+                        if outcome.active {
+                            existing.push(ExistingCuratedSummary {
+                                key: candidate.key.clone(),
+                                value: candidate.value.clone(),
+                                kind: candidate.kind,
+                            });
+                        }
 
                         report.entries_written += 1;
                         report.written_entries.push(WrittenCuratedEntry {
@@ -371,6 +389,8 @@ fn is_valid_entry_key(key: &str) -> bool {
 fn redact_tier2_entry(
     entry: &Tier2Entry,
     redacted_run_aliases: &mut HashMap<String, String>,
+    reserved_run_ids: &mut HashSet<String>,
+    next_alias_idx: &mut usize,
 ) -> (Tier2Entry, usize) {
     let key_r = redact_secrets(&entry.key);
     let val_r = redact_secrets(&entry.value);
@@ -379,12 +399,17 @@ fn redact_tier2_entry(
     let run_r = redact_secrets(&entry.run_id);
     let clean_run_id = if run_r.redacted_kinds.is_empty() {
         run_r.text
+    } else if let Some(existing_alias) = redacted_run_aliases.get(&entry.run_id) {
+        existing_alias.clone()
     } else {
-        let next_idx = redacted_run_aliases.len() + 1;
-        redacted_run_aliases
-            .entry(entry.run_id.clone())
-            .or_insert_with(|| format!("redacted-run-{next_idx:04}"))
-            .clone()
+        loop {
+            let candidate = format!("redacted-run-{:04}", *next_alias_idx);
+            *next_alias_idx += 1;
+            if reserved_run_ids.insert(candidate.clone()) {
+                redacted_run_aliases.insert(entry.run_id.clone(), candidate.clone());
+                break candidate;
+            }
+        }
     };
     let total = key_r.redacted_kinds.len()
         + val_r.redacted_kinds.len()

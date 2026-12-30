@@ -54,6 +54,8 @@ pub struct CuratedWriteOutcome {
     pub stamped_trust: TrustTier,
     /// True when an existing entry was linked and marked superseded.
     pub superseded: bool,
+    /// True when the written entry is active (`superseded_by IS NULL`) after commit.
+    pub active: bool,
 }
 
 /// Destination sink for Tier 3 curated writes and supersession linkage.
@@ -193,6 +195,7 @@ impl CuratedSink for PgStoreSink {
             Ok(CuratedWriteOutcome {
                 stamped_trust: result.trust_tier,
                 superseded: result.superseded,
+                active: result.active,
             })
         })
     }
@@ -512,6 +515,7 @@ impl CuratedSink for GatewayHttpSink {
             Ok(CuratedWriteOutcome {
                 stamped_trust: outcome.trust_tier,
                 superseded: outcome.superseded,
+                active: outcome.active,
             })
         })
     }
@@ -561,6 +565,7 @@ impl CuratedSink for DryRunSink {
             Ok(CuratedWriteOutcome {
                 stamped_trust: write.effective_trust,
                 superseded,
+                active: true,
             })
         })
     }

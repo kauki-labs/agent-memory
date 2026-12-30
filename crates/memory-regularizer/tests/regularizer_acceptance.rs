@@ -1352,6 +1352,73 @@ async fn regularizer_should_paginate_curated_entries_beyond_500_for_supersession
         !recalled_old.found,
         "replaying a superseded predecessor must keep it excluded from default recall"
     );
+
+    // Explicitly reverting (v1 supersedes v2) must reactivate v1 and supersede v2 atomically.
+    let revert_to_v1 = vec![Tier2Entry {
+        bank: "work/traces".to_owned(),
+        key: "service/target/v1".to_owned(),
+        value: "KEY:service/target/v1\nSUPERSEDES:service/target/v2\nTarget service timeout reverted to 30 seconds after soak test."
+            .to_owned(),
+        kind: EntryKind::Decision,
+        source: "runs/run-506.log".to_owned(),
+        revision: "r3".to_owned(),
+        trust_tier: TrustTier::Untrusted,
+        run_id: "run-506".to_owned(),
+        created_at: Utc::now() + Duration::seconds(5),
+    }];
+    let revert_report = regularizer
+        .run(&revert_to_v1, &DeterministicRegularizerLlm, &sink)
+        .await?;
+    assert_eq!(revert_report.entries_superseded, 1);
+
+    let recalled_v1 = store
+        .recall(
+            &reader,
+            "trace-revert-v1",
+            &RecallRequest {
+                run_id: Some("verify-run".to_owned()),
+                key: Some("service/target/v1".to_owned()),
+                query: None,
+                banks: Some(vec![curated_bank.to_owned()]),
+                kinds: None,
+                min_trust: Some(TrustTier::Inferred),
+                mode: RecallMode::Lexical,
+                expand_hops: 0,
+                include_expired: false,
+                include_superseded: false,
+                limit: 5,
+            },
+            None,
+        )
+        .await?;
+    assert!(
+        recalled_v1.found,
+        "explicit reversion must reactivate v1 for default recall"
+    );
+    let recalled_v2 = store
+        .recall(
+            &reader,
+            "trace-revert-v2",
+            &RecallRequest {
+                run_id: Some("verify-run".to_owned()),
+                key: Some("service/target/v2".to_owned()),
+                query: None,
+                banks: Some(vec![curated_bank.to_owned()]),
+                kinds: None,
+                min_trust: Some(TrustTier::Inferred),
+                mode: RecallMode::Lexical,
+                expand_hops: 0,
+                include_expired: false,
+                include_superseded: false,
+                limit: 5,
+            },
+            None,
+        )
+        .await?;
+    assert!(
+        !recalled_v2.found,
+        "explicit reversion must mark v2 as superseded"
+    );
     Ok(())
 }
 
