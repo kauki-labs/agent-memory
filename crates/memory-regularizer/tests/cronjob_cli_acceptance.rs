@@ -701,3 +701,74 @@ fn mint_token_should_reject_invalid_ttl_identical_banks_and_non_loopback_http(
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn mint_token_should_retry_transient_connect_refused_until_gateway_accepts()
+-> anyhow::Result<()> {
+    // Reserve a free loopback port and drop it so initial connect attempts hit ECONNREFUSED,
+    // mimicking a CNI/NetworkPolicy controller finishing peer ipset sync after pod startup.
+    let reserved = TcpListener::bind("127.0.0.1:0").context("reserve port")?;
+    let addr = reserved.local_addr()?;
+    drop(reserved);
+
+    let token_id = Uuid::new_v4();
+    let expected_bearer = format!("scoped-retry-token-{}", Uuid::new_v4().simple());
+    let bearer_for_srv = expected_bearer.clone();
+    let delayed_srv = tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        let listener = tokio::net::TcpListener::bind(addr)
+            .await
+            .expect("bind delayed mock gateway");
+        let router = Router::new().route(
+            "/v2/tokens",
+            post(move || {
+                let bearer = bearer_for_srv.clone();
+                async move {
+                    Json(json!({
+                        "token_id": token_id,
+                        "bearer_token": bearer,
+                        "expires_at": Utc::now() + Duration::minutes(30),
+                    }))
+                }
+            }),
+        );
+        let _ = axum::serve(listener, router).await;
+    });
+
+    let dir = PathBuf::from(format!("/tmp/amcron-retry-{}", Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&dir)?;
+    let admin_tok = dir.join("admin.token");
+    let out_tok = dir.join("scoped.token");
+    std::fs::write(&admin_tok, "test-admin-secret")?;
+
+    let bin = env!("CARGO_BIN_EXE_memory-regularizer");
+    let out = tokio::process::Command::new(bin)
+        .args([
+            "mint-token",
+            "--gateway-url",
+            &format!("http://{addr}"),
+            "--admin-token-file",
+            admin_tok.to_str().context("admin path")?,
+            "--source-bank",
+            "work/traces",
+            "--curated-bank",
+            "org/curated",
+            "--output-token",
+            out_tok.to_str().context("out path")?,
+        ])
+        .output()
+        .await
+        .context("invoke mint-token retry test")?;
+
+    delayed_srv.abort();
+    let saved = std::fs::read_to_string(&out_tok).unwrap_or_default();
+    let _ = std::fs::remove_dir_all(&dir);
+
+    anyhow::ensure!(
+        out.status.success(),
+        "mint-token must retry transient ECONNREFUSED and succeed, got stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(saved.trim(), expected_bearer);
+    Ok(())
+}
