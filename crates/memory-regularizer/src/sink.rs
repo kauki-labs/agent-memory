@@ -5,8 +5,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use memory_proto::{
-    BankMount, CallerIdentity, EntryKind, LinkRequest, MountMode, RecallMode, RecallRequest,
-    RelType, RememberRequest, RememberResponse, TrustTier,
+    BankMount, CallerIdentity, EntryKind, LinkRequest, ListBanksResponse, MountMode, RecallMode,
+    RecallRequest, RelType, RememberRequest, RememberResponse, TrustTier,
 };
 use memory_store::{ExportedEntry, PgMemoryStore};
 use serde::Deserialize;
@@ -250,6 +250,7 @@ pub struct GatewayHttpSink {
     base_url: String,
     token_file: PathBuf,
     http: reqwest::Client,
+    cached_token_trust: Mutex<Option<TrustTier>>,
 }
 
 impl GatewayHttpSink {
@@ -281,7 +282,44 @@ impl GatewayHttpSink {
             base_url: cfg.base_url.trim_end_matches('/').to_owned(),
             token_file: cfg.token_file,
             http,
+            cached_token_trust: Mutex::new(None),
         })
+    }
+
+    async fn resolve_token_trust(&self, token: &str) -> Result<TrustTier, RegularizerError> {
+        if let Ok(guard) = self.cached_token_trust.lock()
+            && let Some(cached) = *guard
+        {
+            return Ok(cached);
+        }
+        let whoami_resp = self
+            .http
+            .get(format!("{}/v2/banks", self.base_url))
+            .bearer_auth(token)
+            .send()
+            .await
+            .map_err(|err| RegularizerError::Sink {
+                reason: format!("pre-flight /v2/banks check failed: {err}"),
+            })?;
+        if !whoami_resp.status().is_success() {
+            return Err(RegularizerError::Sink {
+                reason: format!(
+                    "pre-flight GET /v2/banks returned HTTP {}",
+                    whoami_resp.status()
+                ),
+            });
+        }
+        let identity: ListBanksResponse =
+            whoami_resp
+                .json()
+                .await
+                .map_err(|err| RegularizerError::Sink {
+                    reason: format!("decode pre-flight /v2/banks response: {err}"),
+                })?;
+        if let Ok(mut guard) = self.cached_token_trust.lock() {
+            *guard = Some(identity.trust_stamp);
+        }
+        Ok(identity.trust_stamp)
     }
 
     fn read_token(path: &Path) -> Result<String, RegularizerError> {
@@ -371,6 +409,17 @@ impl CuratedSink for GatewayHttpSink {
     ) -> BoxFuture<'a, Result<CuratedWriteOutcome, RegularizerError>> {
         Box::pin(async move {
             let token = Self::read_token(&self.token_file)?;
+
+            // Fail closed BEFORE writing if the bearer token's server-verified trust_stamp
+            // exceeds the candidate's enforced effective_trust ceiling (INV-5).
+            let token_trust = self.resolve_token_trust(&token).await?;
+            if token_trust == TrustTier::Authoritative || token_trust > write.effective_trust {
+                return Err(RegularizerError::TrustCeilingExceeded {
+                    requested: token_trust,
+                    ceiling: write.effective_trust,
+                });
+            }
+
             let metadata = json!({
                 "source_run_id": write.source_run_id,
                 "evidence_quote": write.evidence_quote,

@@ -803,6 +803,19 @@ impl PgMemoryStore {
             && req.bank == req.to_bank
             && req.from_key != req.to_key
         {
+            let target_exists: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM entries WHERE bank_id = $1 AND key = $2)",
+            )
+            .bind(&req.to_bank)
+            .bind(&req.to_key)
+            .fetch_one(&mut *tx)
+            .await?;
+            if !target_exists {
+                return Err(MemoryStoreError::NotFound {
+                    entity: "entry",
+                    id: format!("{}:{}", req.to_bank, req.to_key),
+                });
+            }
             sqlx::query(
                 r#"
                 UPDATE entries

@@ -27,6 +27,7 @@ uuid.workspace = true
 
 [dev-dependencies]
 anyhow.workspace = true
+axum.workspace = true
 memory-gateway = { path = "../memory-gateway" }
 rstest.workspace = true
 sqlx.workspace = true

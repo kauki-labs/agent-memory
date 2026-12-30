@@ -182,6 +182,7 @@ mod tests {
             "Header: Authorization: Bearer ${TOKEN}",
             "Accepts the `Authorization: Bearer` header only.",
             "Call with Authorization: Bearer ...",
+            "Header: Authorization: Bearer [REDACTED:http-authorization-header]",
         ] {
             reject_secrets(doc).expect("documentation placeholder must not false-positive");
         }

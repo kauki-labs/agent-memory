@@ -557,6 +557,7 @@ def run_live_bakeoff(args: argparse.Namespace) -> list[CandidateScore]:
 
     # Mint scoped tokens: one for baseline ingest/read, one for Candidate A regularizer (`inferred` trust ceiling).
     minted_ids: list[str] = []
+    cleanup_targets: list[tuple[HttpJsonClient, str, list[dict[str, Any]]]] = []
 
     def mint_scoped(principal: str, trust_stamp: str, mounts: list[dict[str, str]]) -> str:
         status, body = admin_client.request(
@@ -605,6 +606,7 @@ def run_live_bakeoff(args: argparse.Namespace) -> list[CandidateScore]:
             "GET", f"/v2/entries?bank={urllib.parse.quote(baseline_bank_id, safe='')}&limit=500"
         )
         base_persisted = base_export.get("entries", []) if status == 200 else []
+        cleanup_targets.append((base_client, baseline_bank_id, base_persisted))
         baseline_score = evaluate_bank(
             "baseline",
             GatewayEvalBank(base_client, baseline_bank_id, recall_mode=args.recall_mode),
@@ -644,9 +646,11 @@ def run_live_bakeoff(args: argparse.Namespace) -> list[CandidateScore]:
             )
 
         status, cur_export = reg_client.request(
-            "GET", f"/v2/entries?bank={urllib.parse.quote(curated_bank_id, safe='')}&limit=500"
+            "GET",
+            f"/v2/entries?bank={urllib.parse.quote(curated_bank_id, safe='')}&include_superseded=true&limit=500",
         )
         cur_persisted = cur_export.get("entries", []) if status == 200 else []
+        cleanup_targets.append((reg_client, curated_bank_id, cur_persisted))
         cand_a_score = evaluate_bank(
             "candidate-a",
             GatewayEvalBank(reg_client, curated_bank_id, recall_mode=args.recall_mode),
@@ -680,6 +684,15 @@ def run_live_bakeoff(args: argparse.Namespace) -> list[CandidateScore]:
 
         return scores
     finally:
+        # Clean up throwaway eval entries before revoking tokens.
+        for client_obj, bank_id, entries_list in cleanup_targets:
+            for item in entries_list:
+                key = item.get("key")
+                if key:
+                    try:
+                        client_obj.request("POST", "/v2/forget", {"bank": bank_id, "key": key})
+                    except Exception:
+                        pass
         for tok_id in minted_ids:
             try:
                 admin_client.request("DELETE", f"/v2/tokens/{tok_id}")

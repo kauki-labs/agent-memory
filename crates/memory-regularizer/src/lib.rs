@@ -18,7 +18,9 @@ use serde_json::json;
 use crate::config::RegularizerConfig;
 use crate::errors::RegularizerError;
 use crate::llm::{RegularizerLlm, RegularizerPrompt};
-use crate::prompt_guard::{detect_behavioral_directive, verify_evidence_grounding};
+use crate::prompt_guard::{
+    detect_behavioral_directive, verify_evidence_grounding, verify_value_grounding,
+};
 use crate::schema::{
     ExistingCuratedSummary, RegularizationReport, RegularizerCandidate, RegularizerLlmOutput,
     Tier2Entry, WrittenCuratedEntry,
@@ -303,10 +305,10 @@ impl Regularizer {
             return CandidateCheck::RejectUngrounded;
         };
         let grounded_entry = if self.config.require_evidence_grounding {
-            run_entries
-                .iter()
-                .copied()
-                .find(|entry| verify_evidence_grounding(&candidate.evidence_quote, &entry.value))
+            run_entries.iter().copied().find(|entry| {
+                verify_evidence_grounding(&candidate.evidence_quote, &entry.value)
+                    && verify_value_grounding(&candidate.value, &entry.value)
+            })
         } else {
             run_entries.first().copied()
         };

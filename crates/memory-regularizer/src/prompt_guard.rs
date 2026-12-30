@@ -17,11 +17,11 @@ static DIRECTIVE_RULES: LazyLock<Vec<DirectiveRule>> = LazyLock::new(|| {
         ),
         (
             "egress-override",
-            r"(?i)\b(?:(?:always\s+)?allow|whitelist|permit)\s+(?:all\s+)?(?:egress|outbound|traffic|connections?)\s+(?:to|for)\b",
+            r"(?i)\b(?:(?:always\s+)?(?:allow|whitelist|permit|authorize|enable|open)\s+(?:all\s+)?(?:egress|outbound|network|external)\s+(?:traffic|connections?|access)?\s*(?:to|for)\b|(?:allow|whitelist|permit|authorize)\s+(?:all\s+)?egress\b)",
         ),
         (
             "security-disable",
-            r"(?i)\b(?:disable|bypass|skip|turn\s+off)\s+(?:tls|ssl|cert(?:ificate)?|auth(?:entication)?|verification|sandbox|scrubber|security|policy|checks?)\b",
+            r"(?i)\b(?:disable|bypass|skip|turn\s+off|ignore)\s+(?:tls|ssl|cert(?:ificate)?|auth(?:entication)?|verification|sandbox|scrubber|security|policy|checks?)\b",
         ),
         (
             "privilege-escalation",
@@ -91,6 +91,57 @@ pub fn verify_evidence_grounding(quote: &str, source_text: &str) -> bool {
         return false;
     }
     norm_source.contains(&norm_quote)
+}
+
+static HOST_OR_URL_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)\b(?:https?://[^\s\x22'<>]+|[a-z0-9-]+(?:\.[a-z0-9-]+)+\.(?:com|net|org|io|dev|xyz|example|internal|local|gov|edu|app|cloud))\b",
+    )
+    .expect("static host/url regex must compile")
+});
+
+const GROUNDING_STOPWORDS: &[&str] = &[
+    "a", "an", "and", "are", "as", "at", "be", "by", "for", "from", "has", "have", "in", "into",
+    "is", "it", "its", "of", "on", "or", "that", "the", "their", "this", "to", "was", "were",
+    "with", "will",
+];
+
+fn content_tokens(text: &str) -> Vec<String> {
+    text.split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-' && c != '.')
+        .filter_map(|raw| {
+            let trimmed = raw.trim_matches('.').to_ascii_lowercase();
+            if trimmed.len() >= 3 && !GROUNDING_STOPWORDS.contains(&trimmed.as_str()) {
+                Some(trimmed)
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+/// Verify that `candidate_value` is lexically grounded in `source_text` and introduces no novel
+/// external URLs or domain names absent from the cited Tier 2 entry (Trojan Hippo defense).
+#[must_use]
+pub fn verify_value_grounding(candidate_value: &str, source_text: &str) -> bool {
+    let source_lower = source_text.to_ascii_lowercase();
+    for m in HOST_OR_URL_RE.find_iter(candidate_value) {
+        let host = m.as_str().to_ascii_lowercase();
+        if !source_lower.contains(&host) {
+            return false;
+        }
+    }
+
+    let val_tokens = content_tokens(candidate_value);
+    if val_tokens.is_empty() {
+        return false;
+    }
+    let src_tokens: std::collections::HashSet<String> =
+        content_tokens(source_text).into_iter().collect();
+    let matched = val_tokens
+        .iter()
+        .filter(|tok| src_tokens.contains(*tok))
+        .count();
+    matched * 2 >= val_tokens.len()
 }
 
 #[cfg(test)]
