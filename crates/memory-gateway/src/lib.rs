@@ -22,8 +22,8 @@ use memory_proto::{
     LinkResponse, ListBanksResponse, MountMode, RecallMode, RecallRequest, RecallResponse,
     RememberRequest, RememberResponse, TrustTier,
 };
-use memory_store::PgMemoryStore;
 use memory_store::tokens::MintTokenSpec;
+use memory_store::{PgMemoryStore, UpsertSupersedeResponse};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -121,10 +121,23 @@ struct ListEntriesQuery {
     include_superseded: bool,
     #[serde(default = "default_export_limit")]
     limit: usize,
+    #[serde(default)]
+    offset: usize,
 }
 
 const fn default_export_limit() -> usize {
     200
+}
+
+/// Request payload for `POST :8443/v2/upsert-supersede` (atomic entry upsert + optional supersession).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpsertSupersedeRequest {
+    /// Entry payload to store.
+    pub entry: RememberRequest,
+    /// Optional existing entry key in the same bank superseded by `entry`.
+    #[serde(default)]
+    pub supersedes: Option<String>,
 }
 
 impl GatewayState {
@@ -407,6 +420,62 @@ impl GatewayState {
             })
     }
 
+    /// Execute atomic `upsert-supersede`, scrubbing and checking write permissions before embedding.
+    pub async fn op_upsert_supersede(
+        &self,
+        caller: &CallerIdentity,
+        trace_id: &str,
+        req: &UpsertSupersedeRequest,
+    ) -> Result<UpsertSupersedeResponse, GatewayError> {
+        self.metrics.record_op("upsert-supersede");
+        req.entry.validate(&self.store.config().limits)?;
+
+        memory_store::scrubber::reject_secrets(&req.entry.key)?;
+        memory_store::scrubber::reject_secrets(&req.entry.value)?;
+        memory_store::scrubber::reject_secrets(&req.entry.source)?;
+        memory_store::scrubber::reject_secrets(&req.entry.revision)?;
+        if let Some(meta) = &req.entry.metadata {
+            memory_store::scrubber::reject_secrets(&meta.to_string())?;
+        }
+        if let Some(old_key) = req.supersedes.as_deref() {
+            memory_store::scrubber::reject_secrets(old_key)?;
+        }
+
+        if !caller.can_write(&req.entry.bank) {
+            self.metrics.record_refusal("upsert-supersede");
+            return self
+                .store
+                .upsert_and_supersede(caller, trace_id, &req.entry, &[], req.supersedes.as_deref())
+                .await
+                .map_err(GatewayError::from);
+        }
+
+        let embed_input = format!("{} {}", req.entry.key, req.entry.value);
+        let started = Instant::now();
+        let vec = self.embed.embed_one(&embed_input).await?;
+        let micros = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+        self.metrics.record_embed_micros(micros);
+
+        self.store
+            .upsert_and_supersede(
+                caller,
+                trace_id,
+                &req.entry,
+                &vec,
+                req.supersedes.as_deref(),
+            )
+            .await
+            .map_err(|err| {
+                if matches!(
+                    err,
+                    memory_store::errors::MemoryStoreError::AccessDenied { .. }
+                ) {
+                    self.metrics.record_refusal("upsert-supersede");
+                }
+                GatewayError::from(err)
+            })
+    }
+
     /// Execute `forget` with metrics accounting.
     pub async fn op_forget(
         &self,
@@ -472,6 +541,7 @@ pub fn build_human_router(state: GatewayState) -> Router {
         .route("/v2/entries", get(handle_list_entries))
         .route("/v2/recall", post(handle_recall))
         .route("/v2/remember", post(handle_remember))
+        .route("/v2/upsert-supersede", post(handle_upsert_supersede))
         .route("/v2/forget", post(handle_forget))
         .route("/v2/link", post(handle_link))
         .route("/v2/tokens", post(handle_mint_token))
@@ -539,6 +609,7 @@ async fn handle_list_entries(
             &query.bank,
             query.include_superseded,
             query.limit,
+            query.offset,
         )
         .await
         .map_err(|err| {
@@ -626,6 +697,31 @@ async fn handle_remember(
     let req: RememberRequest =
         serde_json::from_value(raw).map_err(|e| GatewayError::InvalidInput(e.to_string()))?;
     let resp = state.op_remember(&caller, &trace_id, &req).await?;
+    Ok(with_trace(
+        (StatusCode::OK, Json(resp)).into_response(),
+        &trace_id,
+    ))
+}
+
+async fn handle_upsert_supersede(
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+    Json(raw): Json<Value>,
+) -> Result<Response, GatewayError> {
+    let trace_id = extract_or_mint_trace_id(&headers);
+    let caller = state.authenticate_bearer(&headers).await?;
+    let forged_nested = raw.get("entry").is_some_and(has_forged_identity_fields);
+    if has_forged_identity_fields(&raw) || forged_nested {
+        state
+            .record_forged_field_refusal(&caller, &trace_id, "upsert-supersede")
+            .await;
+        return Err(GatewayError::AccessDenied(
+            "caller-supplied role or trust_tier fields are forbidden".to_owned(),
+        ));
+    }
+    let req: UpsertSupersedeRequest =
+        serde_json::from_value(raw).map_err(|e| GatewayError::InvalidInput(e.to_string()))?;
+    let resp = state.op_upsert_supersede(&caller, &trace_id, &req).await?;
     Ok(with_trace(
         (StatusCode::OK, Json(resp)).into_response(),
         &trace_id,

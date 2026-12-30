@@ -80,6 +80,7 @@ impl Regularizer {
             rejected_schema: 0,
             rejected_ungrounded: 0,
             rejected_secrets: 0,
+            rejected_trust_conflicts: 0,
             prompt_tokens: 0,
             completion_tokens: 0,
             llm_latency_ms: 0,
@@ -174,7 +175,22 @@ impl Regularizer {
                             supersedes: candidate.supersedes.clone(),
                         };
 
-                        let outcome = sink.upsert_and_supersede(&write).await?;
+                        let outcome = match sink.upsert_and_supersede(&write).await {
+                            Ok(outcome) => outcome,
+                            Err(RegularizerError::Store(
+                                memory_store::errors::MemoryStoreError::AccessDenied { .. },
+                            )) => {
+                                tracing::warn!(
+                                    key = %candidate.key,
+                                    supersedes = ?candidate.supersedes,
+                                    effective_trust = ?effective_trust,
+                                    "rejected lower-trust overwrite or supersession of higher-trust entry"
+                                );
+                                report.rejected_trust_conflicts += 1;
+                                continue;
+                            }
+                            Err(err) => return Err(err),
+                        };
                         if outcome.stamped_trust == TrustTier::Authoritative {
                             return Err(RegularizerError::TrustCeilingExceeded {
                                 requested: TrustTier::Authoritative,

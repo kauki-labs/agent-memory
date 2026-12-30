@@ -106,6 +106,23 @@ pub struct ExportedEntry {
     pub superseded_by: Option<String>,
 }
 
+/// Outcome of an atomic upsert-and-supersede transaction.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpsertSupersedeResponse {
+    /// Target bank identifier.
+    pub bank: String,
+    /// Upserted entry key.
+    pub key: String,
+    /// Provenance source pointer.
+    pub source: String,
+    /// Source content revision.
+    pub revision: String,
+    /// Server-stamped trust tier applied to the entry.
+    pub trust_tier: TrustTier,
+    /// True when the requested prior key existed and was linked + marked `superseded_by`.
+    pub superseded: bool,
+}
+
 /// PostgreSQL + `pgvector` implementation of the Memory Seam v2 storage backend.
 #[derive(Debug, Clone)]
 pub struct PgMemoryStore {
@@ -403,7 +420,7 @@ impl PgMemoryStore {
         let trust_tier = caller.trust_stamp;
         let vec = Vector::from(embedding.to_vec());
 
-        sqlx::query(
+        let upsert = sqlx::query(
             r#"
             INSERT INTO entries (
                 bank_id, key, value, kind, source, revision,
@@ -426,6 +443,7 @@ impl PgMemoryStore {
                 superseded_by = EXCLUDED.superseded_by,
                 embedding = EXCLUDED.embedding,
                 updated_at = now()
+            WHERE entries.trust_rank <= EXCLUDED.trust_rank
             "#,
         )
         .bind(&req.bank)
@@ -445,6 +463,23 @@ impl PgMemoryStore {
         .bind(vec)
         .execute(&self.pool)
         .await?;
+
+        if upsert.rows_affected() == 0 {
+            self.record_refusal(
+                trace_id,
+                "remember",
+                caller,
+                run_id,
+                Some(&req.bank),
+                Some(&req.key),
+                None,
+            )
+            .await?;
+            return Err(MemoryStoreError::AccessDenied {
+                bank: req.bank.clone(),
+                op: "remember",
+            });
+        }
 
         self.record_audit(
             trace_id,
@@ -803,17 +838,34 @@ impl PgMemoryStore {
             && req.bank == req.to_bank
             && req.from_key != req.to_key
         {
-            let target_exists: bool = sqlx::query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM entries WHERE bank_id = $1 AND key = $2)",
+            let target_trust: Option<i16> = sqlx::query_scalar(
+                "SELECT trust_rank FROM entries WHERE bank_id = $1 AND key = $2 FOR UPDATE",
             )
             .bind(&req.to_bank)
             .bind(&req.to_key)
-            .fetch_one(&mut *tx)
+            .fetch_optional(&mut *tx)
             .await?;
-            if !target_exists {
+            let Some(target_trust_rank) = target_trust else {
                 return Err(MemoryStoreError::NotFound {
                     entity: "entry",
                     id: format!("{}:{}", req.to_bank, req.to_key),
+                });
+            };
+            if target_trust_rank > caller.trust_stamp.rank() {
+                drop(tx);
+                self.record_refusal(
+                    trace_id,
+                    "link",
+                    caller,
+                    run_id,
+                    Some(&req.to_bank),
+                    Some(&req.to_key),
+                    None,
+                )
+                .await?;
+                return Err(MemoryStoreError::AccessDenied {
+                    bank: req.to_bank.clone(),
+                    op: "link",
                 });
             }
             sqlx::query(
@@ -823,11 +875,13 @@ impl PgMemoryStore {
                 WHERE bank_id = $2
                   AND key = $3
                   AND superseded_by IS NULL
+                  AND trust_rank <= $4
                 "#,
             )
             .bind(&req.from_key)
             .bind(&req.to_bank)
             .bind(&req.to_key)
+            .bind(caller.trust_stamp.rank())
             .execute(&mut *tx)
             .await?;
         }
@@ -865,7 +919,252 @@ impl PgMemoryStore {
         })
     }
 
-    /// List non-expired entries in one mounted `ro`/`rw` bank for offline regularization.
+    /// Atomically upsert a new entry and (when present in the same bank) link + mark a superseded
+    /// prior entry in a single PostgreSQL transaction, enforcing trust monotonicity (`caller.trust >= existing.trust`).
+    pub async fn upsert_and_supersede(
+        &self,
+        caller: &CallerIdentity,
+        trace_id: &str,
+        req: &RememberRequest,
+        embedding: &[f32],
+        supersedes_key: Option<&str>,
+    ) -> Result<UpsertSupersedeResponse, MemoryStoreError> {
+        req.validate(&self.config.limits)?;
+        reject_secrets(&req.key)?;
+        reject_secrets(&req.value)?;
+        reject_secrets(&req.source)?;
+        reject_secrets(&req.revision)?;
+        if let Some(meta) = &req.metadata {
+            reject_secrets(&meta.to_string())?;
+        }
+        if let Some(old_key) = supersedes_key {
+            reject_secrets(old_key)?;
+        }
+
+        let run_id = req
+            .run_id
+            .as_deref()
+            .or(caller.run_id.as_deref())
+            .unwrap_or("default");
+
+        if !caller.can_write(&req.bank) {
+            self.record_refusal(
+                trace_id,
+                "upsert-supersede",
+                caller,
+                run_id,
+                Some(&req.bank),
+                Some(&req.key),
+                None,
+            )
+            .await?;
+            return Err(MemoryStoreError::AccessDenied {
+                bank: req.bank.clone(),
+                op: "upsert-supersede",
+            });
+        }
+
+        if embedding.len() != self.config.embed_dim {
+            return Err(MemoryStoreError::EmbeddingDimensionMismatch {
+                expected: self.config.embed_dim,
+                actual: embedding.len(),
+            });
+        }
+
+        let mut tx = self.pool.begin().await?;
+        let bank_row = sqlx::query("SELECT default_ttl_sec FROM banks WHERE bank_id = $1")
+            .bind(&req.bank)
+            .fetch_optional(&mut *tx)
+            .await?;
+        let Some(bank_row) = bank_row else {
+            return Err(MemoryStoreError::NotFound {
+                entity: "bank",
+                id: req.bank.clone(),
+            });
+        };
+        let default_ttl_sec: Option<i32> = bank_row.try_get("default_ttl_sec")?;
+        let valid_from = req.valid_from.unwrap_or_else(Utc::now);
+        let valid_to = req.valid_to.or_else(|| {
+            default_ttl_sec.map(|sec| valid_from + chrono::Duration::seconds(i64::from(sec)))
+        });
+        let metadata = req
+            .metadata
+            .clone()
+            .unwrap_or_else(|| Value::Object(serde_json::Map::new()));
+        let trust_tier = caller.trust_stamp;
+        let vec = Vector::from(embedding.to_vec());
+
+        // Atomic trust-monotonic upsert: lower-trust caller cannot overwrite higher-trust entry.
+        let upsert = sqlx::query(
+            r#"
+            INSERT INTO entries (
+                bank_id, key, value, kind, source, revision,
+                trust_tier, trust_rank, principal, run_id,
+                metadata, valid_from, valid_to, superseded_by, embedding, updated_at
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, now())
+            ON CONFLICT (bank_id, key) DO UPDATE SET
+                value = EXCLUDED.value,
+                kind = EXCLUDED.kind,
+                source = EXCLUDED.source,
+                revision = EXCLUDED.revision,
+                trust_tier = EXCLUDED.trust_tier,
+                trust_rank = EXCLUDED.trust_rank,
+                principal = EXCLUDED.principal,
+                run_id = EXCLUDED.run_id,
+                metadata = EXCLUDED.metadata,
+                valid_from = EXCLUDED.valid_from,
+                valid_to = EXCLUDED.valid_to,
+                superseded_by = EXCLUDED.superseded_by,
+                embedding = EXCLUDED.embedding,
+                updated_at = now()
+            WHERE entries.trust_rank <= EXCLUDED.trust_rank
+            "#,
+        )
+        .bind(&req.bank)
+        .bind(&req.key)
+        .bind(&req.value)
+        .bind(req.kind.as_str())
+        .bind(&req.source)
+        .bind(&req.revision)
+        .bind(trust_tier.as_str())
+        .bind(trust_tier.rank())
+        .bind(&caller.principal)
+        .bind(run_id)
+        .bind(metadata)
+        .bind(valid_from)
+        .bind(valid_to)
+        .bind(&req.superseded_by)
+        .bind(vec)
+        .execute(&mut *tx)
+        .await?;
+
+        if upsert.rows_affected() == 0 {
+            drop(tx);
+            self.record_refusal(
+                trace_id,
+                "upsert-supersede",
+                caller,
+                run_id,
+                Some(&req.bank),
+                Some(&req.key),
+                None,
+            )
+            .await?;
+            return Err(MemoryStoreError::AccessDenied {
+                bank: req.bank.clone(),
+                op: "upsert-supersede",
+            });
+        }
+
+        let mut superseded = false;
+        if let Some(old_key) = supersedes_key
+            && !old_key.trim().is_empty()
+            && old_key != req.key
+        {
+            let target_trust: Option<i16> = sqlx::query_scalar(
+                "SELECT trust_rank FROM entries WHERE bank_id = $1 AND key = $2 FOR UPDATE",
+            )
+            .bind(&req.bank)
+            .bind(old_key)
+            .fetch_optional(&mut *tx)
+            .await?;
+
+            if let Some(target_trust_rank) = target_trust {
+                if target_trust_rank > trust_tier.rank() {
+                    // Roll back the entire transaction so no half-applied entry remains.
+                    drop(tx);
+                    self.record_refusal(
+                        trace_id,
+                        "upsert-supersede",
+                        caller,
+                        run_id,
+                        Some(&req.bank),
+                        Some(old_key),
+                        None,
+                    )
+                    .await?;
+                    return Err(MemoryStoreError::AccessDenied {
+                        bank: req.bank.clone(),
+                        op: "upsert-supersede",
+                    });
+                }
+
+                sqlx::query(
+                    r#"
+                    INSERT INTO edges (bank_id, from_key, rel_type, to_bank, to_key, source, revision)
+                    VALUES ($1, $2, $3, $4, $5, $6, $7)
+                    ON CONFLICT (bank_id, from_key, rel_type, to_bank, to_key) DO UPDATE SET
+                        source = EXCLUDED.source,
+                        revision = EXCLUDED.revision
+                    "#,
+                )
+                .bind(&req.bank)
+                .bind(&req.key)
+                .bind(RelType::Supersedes.as_str())
+                .bind(&req.bank)
+                .bind(old_key)
+                .bind(&req.source)
+                .bind(&req.revision)
+                .execute(&mut *tx)
+                .await?;
+
+                let marked = sqlx::query(
+                    r#"
+                    UPDATE entries
+                    SET superseded_by = $1, updated_at = now()
+                    WHERE bank_id = $2
+                      AND key = $3
+                      AND superseded_by IS NULL
+                      AND trust_rank <= $4
+                    "#,
+                )
+                .bind(&req.key)
+                .bind(&req.bank)
+                .bind(old_key)
+                .bind(trust_tier.rank())
+                .execute(&mut *tx)
+                .await?;
+                superseded = marked.rows_affected() > 0;
+            }
+        }
+
+        tx.commit().await?;
+
+        self.record_audit(
+            trace_id,
+            "upsert-supersede",
+            caller,
+            run_id,
+            Some(&req.bank),
+            "ok",
+            None,
+            Some(&req.key),
+            None,
+            std::slice::from_ref(&req.source),
+        )
+        .await?;
+        self.record_metric(
+            "memory-ops",
+            1.0,
+            "upsert-supersede",
+            &caller.role,
+            run_id,
+            Some(&req.bank),
+        )
+        .await?;
+
+        Ok(UpsertSupersedeResponse {
+            bank: req.bank.clone(),
+            key: req.key.clone(),
+            source: req.source.clone(),
+            revision: req.revision.clone(),
+            trust_tier,
+            superseded,
+        })
+    }
+
+    /// List non-expired entries in one mounted `ro`/`rw` bank with pagination for offline regularization.
     pub async fn list_bank_entries(
         &self,
         caller: &CallerIdentity,
@@ -873,6 +1172,7 @@ impl PgMemoryStore {
         bank: &str,
         include_superseded: bool,
         limit: usize,
+        offset: usize,
     ) -> Result<Vec<ExportedEntry>, MemoryStoreError> {
         validate_bank_id(bank)?;
         let run_id = caller.run_id.as_deref().unwrap_or("default");
@@ -894,6 +1194,7 @@ impl PgMemoryStore {
         }
 
         let bounded = i64::try_from(limit.clamp(1, 500)).unwrap_or(500);
+        let offset_i64 = i64::try_from(offset).unwrap_or(i64::MAX);
         let rows = sqlx::query(
             r#"
             SELECT bank_id, key, value, kind, source, revision,
@@ -904,11 +1205,13 @@ impl PgMemoryStore {
               AND ($2::boolean OR superseded_by IS NULL)
             ORDER BY valid_from ASC, key ASC
             LIMIT $3
+            OFFSET $4
             "#,
         )
         .bind(bank)
         .bind(include_superseded)
         .bind(bounded)
+        .bind(offset_i64)
         .fetch_all(&self.pool)
         .await?;
 

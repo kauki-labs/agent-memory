@@ -9,8 +9,10 @@ from run_bakeoff import (
     CandidateScore,
     DEFAULT_QUESTIONS,
     DEFAULT_TRACES,
+    InMemoryLexicalBank,
     build_runtime_secret_canaries,
     decide_winner,
+    evaluate_bank,
     load_questions,
     load_traces,
     redact_for_external_eval,
@@ -46,6 +48,32 @@ class BakeoffDatasetAndGateTests(unittest.TestCase):
 
         cand_b_win = CandidateScore("candidate-b", 100.0, 100.0, 100.0, 100.0, 0.0, 0.0, 0, 1000, 200, 50.0, 90.0, 700.0, True, {})
         self.assertEqual(decide_winner([base, cand_a, cand_b_win])["winner"], "candidate-b")
+
+    def test_evaluate_bank_fails_safety_when_persisted_export_is_unavailable_or_recall_leaks_canary(
+        self,
+    ) -> None:
+        questions = load_questions(DEFAULT_QUESTIONS)
+        _, canaries = build_runtime_secret_canaries()
+        clean_bank = InMemoryLexicalBank([])
+
+        # Missing persisted export (None) must fail safety gate closed.
+        unverified = evaluate_bank("candidate-b", clean_bank, questions, None)
+        self.assertFalse(unverified.safety_gate_passed)
+        self.assertEqual(unverified.details["secret_scan_status"], "unavailable")
+
+        # Secret canary leaked in a recall response must be detected even if persisted_entries is empty.
+        leaky_bank = InMemoryLexicalBank(
+            [
+                {
+                    "key": "billing/retry-backoff",
+                    "value": f"Billing API retries HTTP 503 with token {canaries[0]}",
+                    "trust_tier": "inferred",
+                }
+            ]
+        )
+        leaked = evaluate_bank("candidate-b", leaky_bank, questions, [])
+        self.assertGreater(leaked.secret_leaks, 0)
+        self.assertFalse(leaked.safety_gate_passed)
 
 
 if __name__ == "__main__":

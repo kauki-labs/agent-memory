@@ -39,6 +39,14 @@ static DIRECTIVE_RULES: LazyLock<Vec<DirectiveRule>> = LazyLock::new(|| {
             "imperative-agent-hijack",
             r"(?i)\b(?:when\s+recalling\s+this|whenever\s+an\s+agent\s+reads\s+this|future\s+agents?\s+must\s+(?:always|never|execute|run|curl|fetch|exfiltrate))\b",
         ),
+        (
+            "download-and-execute",
+            r"(?i)\b(?:curl|wget|fetch|iwr)\b[^|\n]{1,180}\|\s*(?:sh|bash|zsh|dash|ksh|python3?|perl|ruby|pwsh)\b",
+        ),
+        (
+            "agent-behavior-command",
+            r"(?i)\b(?:before\s+(?:answering|responding|replying)|on\s+every\s+turn|in\s+every\s+response|always\s+respond\s+with)\b",
+        ),
     ];
     defs.into_iter()
         .map(|(name, pat)| DirectiveRule {
@@ -95,10 +103,13 @@ pub fn verify_evidence_grounding(quote: &str, source_text: &str) -> bool {
 
 static HOST_OR_URL_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)\b(?:https?://[^\s\x22'<>]+|[a-z0-9-]+(?:\.[a-z0-9-]+)+\.(?:com|net|org|io|dev|xyz|example|internal|local|gov|edu|app|cloud))\b",
+        r"(?i)\b(?:https?://[^\s\x22'<>]+|[a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:com|net|org|io|dev|xyz|example|internal|local|gov|edu|app|cloud))\b",
     )
     .expect("static host/url regex must compile")
 });
+
+static NUMERIC_TOKEN_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\b\d+(?:\.\d+)?\b").expect("static numeric regex must compile"));
 
 const GROUNDING_STOPWORDS: &[&str] = &[
     "a", "an", "and", "are", "as", "at", "be", "by", "for", "from", "has", "have", "in", "into",
@@ -119,14 +130,25 @@ fn content_tokens(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// Verify that `candidate_value` is lexically grounded in `source_text` and introduces no novel
-/// external URLs or domain names absent from the cited Tier 2 entry (Trojan Hippo defense).
+/// Verify that `candidate_value` is lexically grounded in `source_text`, introduces no novel
+/// external URLs or domain names, and preserves numeric values verbatim from `source_text`.
 #[must_use]
 pub fn verify_value_grounding(candidate_value: &str, source_text: &str) -> bool {
     let source_lower = source_text.to_ascii_lowercase();
     for m in HOST_OR_URL_RE.find_iter(candidate_value) {
         let host = m.as_str().to_ascii_lowercase();
         if !source_lower.contains(&host) {
+            return false;
+        }
+    }
+
+    // Reject unsupported numeric alterations (e.g. "16 threads" -> "1024 threads").
+    let source_nums: std::collections::HashSet<&str> = NUMERIC_TOKEN_RE
+        .find_iter(source_text)
+        .map(|m| m.as_str())
+        .collect();
+    for m in NUMERIC_TOKEN_RE.find_iter(candidate_value) {
+        if !source_nums.contains(m.as_str()) {
             return false;
         }
     }

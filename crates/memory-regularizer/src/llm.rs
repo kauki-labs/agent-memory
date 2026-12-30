@@ -98,16 +98,47 @@ struct ChatUsage {
     completion_tokens: u64,
 }
 
+/// Validate an HTTP endpoint URL, requiring `https://` for every non-loopback host.
+///
+/// Returns `(normalized_base_url, https_only)`.
+pub fn validate_endpoint_url(
+    raw_url: &str,
+    field_name: &str,
+) -> Result<(String, bool), RegularizerError> {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() {
+        return Err(RegularizerError::InvalidConfig {
+            reason: format!("{field_name} must be non-empty"),
+        });
+    }
+    let parsed = reqwest::Url::parse(trimmed).map_err(|err| RegularizerError::InvalidConfig {
+        reason: format!("invalid {field_name} '{trimmed}': {err}"),
+    })?;
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| RegularizerError::InvalidConfig {
+            reason: format!("{field_name} must include a host"),
+        })?;
+    let is_loopback = matches!(host, "localhost" | "127.0.0.1" | "::1" | "[::1]");
+    match parsed.scheme() {
+        "https" => Ok((trimmed.trim_end_matches('/').to_owned(), true)),
+        "http" if is_loopback => Ok((trimmed.trim_end_matches('/').to_owned(), false)),
+        "http" => Err(RegularizerError::InvalidConfig {
+            reason: format!("{field_name} must use https:// for non-loopback host '{host}'"),
+        }),
+        other => Err(RegularizerError::InvalidConfig {
+            reason: format!("{field_name} has unsupported URL scheme '{other}'"),
+        }),
+    }
+}
+
 impl OpenAiCompatibleLlm {
-    /// Build a verified-TLS OpenAI-compatible HTTP client.
+    /// Build a verified-TLS OpenAI-compatible HTTP client (HTTPS-only for non-loopback hosts).
     pub fn new(cfg: OpenAiLlmConfig) -> Result<Self, RegularizerError> {
-        if cfg.base_url.trim().is_empty() {
-            return Err(RegularizerError::InvalidConfig {
-                reason: "llm base_url must be non-empty".to_owned(),
-            });
-        }
+        let (base_url, https_only) = validate_endpoint_url(&cfg.base_url, "llm base_url")?;
         let mut builder = reqwest::Client::builder()
             .use_rustls_tls()
+            .https_only(https_only)
             .timeout(Duration::from_secs(cfg.timeout_secs.clamp(5, 300)));
         if let Some(ca_path) = &cfg.ca_cert {
             let pem = std::fs::read(ca_path).map_err(|err| RegularizerError::InvalidConfig {
@@ -126,7 +157,7 @@ impl OpenAiCompatibleLlm {
                 reason: format!("failed to build HTTP client: {err}"),
             })?;
         Ok(Self {
-            base_url: cfg.base_url.trim_end_matches('/').to_owned(),
+            base_url,
             token_file: cfg.token_file,
             http,
         })

@@ -114,6 +114,8 @@ pub struct RegularizationReport {
     pub rejected_ungrounded: usize,
     /// Candidates rejected because secret material appeared in proposed output.
     pub rejected_secrets: usize,
+    /// Candidates rejected because a lower-trust source tried to overwrite or supersede higher-trust data.
+    pub rejected_trust_conflicts: usize,
     /// Aggregate prompt tokens spent across all batches.
     pub prompt_tokens: u64,
     /// Aggregate completion tokens spent across all batches.

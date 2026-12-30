@@ -5,16 +5,17 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use memory_proto::{
-    BankMount, CallerIdentity, EntryKind, LinkRequest, ListBanksResponse, MountMode, RecallMode,
-    RecallRequest, RelType, RememberRequest, RememberResponse, TrustTier,
+    BankMount, CallerIdentity, EntryKind, ListBanksResponse, MountMode, RememberRequest, TrustTier,
 };
-use memory_store::{ExportedEntry, PgMemoryStore};
+use memory_store::{ExportedEntry, PgMemoryStore, UpsertSupersedeResponse};
 use serde::Deserialize;
 use serde_json::json;
 
 use crate::errors::RegularizerError;
-use crate::llm::BoxFuture;
+use crate::llm::{BoxFuture, validate_endpoint_url};
 use crate::schema::{ExistingCuratedSummary, Tier2Entry};
+
+const EXPORT_PAGE_SIZE: usize = 500;
 
 /// Validated curated entry ready to write to Tier 3.
 #[derive(Debug, Clone)]
@@ -119,18 +120,32 @@ impl CuratedSink for PgStoreSink {
     ) -> BoxFuture<'a, Result<Vec<ExistingCuratedSummary>, RegularizerError>> {
         Box::pin(async move {
             let caller = self.caller_for(curated_bank, TrustTier::Inferred, "regularizer-list");
-            let entries = self
-                .store
-                .list_bank_entries(&caller, "regularizer-list", curated_bank, false, 500)
-                .await?;
-            Ok(entries
-                .into_iter()
-                .map(|entry| ExistingCuratedSummary {
+            let mut all = Vec::new();
+            let mut offset = 0usize;
+            loop {
+                let page = self
+                    .store
+                    .list_bank_entries(
+                        &caller,
+                        "regularizer-list",
+                        curated_bank,
+                        false,
+                        EXPORT_PAGE_SIZE,
+                        offset,
+                    )
+                    .await?;
+                let fetched = page.len();
+                all.extend(page.into_iter().map(|entry| ExistingCuratedSummary {
                     key: entry.key,
                     value: entry.value,
                     kind: entry.kind,
-                })
-                .collect())
+                }));
+                if fetched < EXPORT_PAGE_SIZE {
+                    break;
+                }
+                offset = offset.saturating_add(fetched);
+            }
+            Ok(all)
         })
     }
 
@@ -151,9 +166,9 @@ impl CuratedSink for PgStoreSink {
                 "regularizer_model": write.regularizer_model,
             });
 
-            let remembered = self
+            let result = self
                 .store
-                .remember(
+                .upsert_and_supersede(
                     &caller,
                     &trace_id,
                     &RememberRequest {
@@ -170,60 +185,13 @@ impl CuratedSink for PgStoreSink {
                         superseded_by: None,
                     },
                     &embedding,
+                    write.supersedes.as_deref(),
                 )
                 .await?;
 
-            let mut superseded = false;
-            if let Some(old_key) = write.supersedes.as_deref()
-                && old_key != write.key
-            {
-                let old_exists = self
-                    .store
-                    .recall(
-                        &caller,
-                        &trace_id,
-                        &RecallRequest {
-                            run_id: Some(write.source_run_id.clone()),
-                            key: Some(old_key.to_owned()),
-                            query: None,
-                            banks: Some(vec![write.bank.clone()]),
-                            kinds: None,
-                            min_trust: Some(TrustTier::Untrusted),
-                            mode: RecallMode::Lexical,
-                            expand_hops: 0,
-                            include_expired: false,
-                            include_superseded: false,
-                            limit: 1,
-                        },
-                        None,
-                    )
-                    .await?
-                    .found;
-
-                if old_exists {
-                    self.store
-                        .link(
-                            &caller,
-                            &trace_id,
-                            &LinkRequest {
-                                run_id: Some(write.source_run_id.clone()),
-                                bank: write.bank.clone(),
-                                from_key: write.key.clone(),
-                                rel_type: RelType::Supersedes,
-                                to_bank: write.bank.clone(),
-                                to_key: old_key.to_owned(),
-                                source: write.source.clone(),
-                                revision: write.revision.clone(),
-                            },
-                        )
-                        .await?;
-                    superseded = true;
-                }
-            }
-
             Ok(CuratedWriteOutcome {
-                stamped_trust: remembered.trust_tier,
-                superseded,
+                stamped_trust: result.trust_tier,
+                superseded: result.superseded,
             })
         })
     }
@@ -254,15 +222,12 @@ pub struct GatewayHttpSink {
 }
 
 impl GatewayHttpSink {
-    /// Construct a verified-TLS remote `memory-gateway` sink.
+    /// Construct a verified-TLS remote `memory-gateway` sink (HTTPS-only for non-loopback hosts).
     pub fn new(cfg: GatewaySinkConfig) -> Result<Self, RegularizerError> {
-        if cfg.base_url.trim().is_empty() {
-            return Err(RegularizerError::InvalidConfig {
-                reason: "gateway base_url must be non-empty".to_owned(),
-            });
-        }
+        let (base_url, https_only) = validate_endpoint_url(&cfg.base_url, "gateway base_url")?;
         let mut builder = reqwest::Client::builder()
             .use_rustls_tls()
+            .https_only(https_only)
             .timeout(Duration::from_secs(30));
         if let Some(ca_path) = &cfg.ca_cert {
             let pem = std::fs::read(ca_path).map_err(|err| RegularizerError::InvalidConfig {
@@ -279,7 +244,7 @@ impl GatewayHttpSink {
             reason: format!("failed to build gateway HTTP client: {err}"),
         })?;
         Ok(Self {
-            base_url: cfg.base_url.trim_end_matches('/').to_owned(),
+            base_url,
             token_file: cfg.token_file,
             http,
             cached_token_trust: Mutex::new(None),
@@ -338,39 +303,47 @@ impl GatewayHttpSink {
         Ok(trimmed.to_owned())
     }
 
-    /// Export non-expired entries from a mounted `ro` Tier 2 bank via `GET /v2/entries`.
+    /// Export non-expired entries from a mounted `ro` Tier 2 bank via paginated `GET /v2/entries`.
     pub async fn export_tier2_bank(
         &self,
         bank: &str,
-        limit: usize,
+        max_entries: usize,
     ) -> Result<Vec<Tier2Entry>, RegularizerError> {
         let token = Self::read_token(&self.token_file)?;
-        let resp = self
-            .http
-            .get(format!("{}/v2/entries", self.base_url))
-            .query(&[
-                ("bank", bank.to_owned()),
-                ("limit", limit.clamp(1, 500).to_string()),
-            ])
-            .bearer_auth(token)
-            .send()
-            .await
-            .map_err(|err| RegularizerError::Sink {
-                reason: format!("export request failed: {err}"),
-            })?;
-        if !resp.status().is_success() {
-            return Err(RegularizerError::Sink {
-                reason: format!("GET /v2/entries returned HTTP {}", resp.status()),
-            });
-        }
-        let body: ListEntriesResponse =
-            resp.json().await.map_err(|err| RegularizerError::Sink {
-                reason: format!("decode /v2/entries response: {err}"),
-            })?;
-        Ok(body
-            .entries
-            .into_iter()
-            .map(|e| Tier2Entry {
+        let mut all = Vec::new();
+        let mut offset = 0usize;
+        let cap = max_entries.max(1);
+        loop {
+            let remaining = cap.saturating_sub(all.len());
+            if remaining == 0 {
+                break;
+            }
+            let page_limit = remaining.min(EXPORT_PAGE_SIZE);
+            let resp = self
+                .http
+                .get(format!("{}/v2/entries", self.base_url))
+                .query(&[
+                    ("bank", bank.to_owned()),
+                    ("limit", page_limit.to_string()),
+                    ("offset", offset.to_string()),
+                ])
+                .bearer_auth(&token)
+                .send()
+                .await
+                .map_err(|err| RegularizerError::Sink {
+                    reason: format!("export request failed: {err}"),
+                })?;
+            if !resp.status().is_success() {
+                return Err(RegularizerError::Sink {
+                    reason: format!("GET /v2/entries returned HTTP {}", resp.status()),
+                });
+            }
+            let body: ListEntriesResponse =
+                resp.json().await.map_err(|err| RegularizerError::Sink {
+                    reason: format!("decode /v2/entries response: {err}"),
+                })?;
+            let fetched = body.entries.len();
+            all.extend(body.entries.into_iter().map(|e| Tier2Entry {
                 bank: e.bank,
                 key: e.key,
                 value: e.value,
@@ -380,8 +353,58 @@ impl GatewayHttpSink {
                 trust_tier: e.trust_tier,
                 run_id: e.run_id,
                 created_at: e.created_at,
-            })
-            .collect())
+            }));
+            if fetched < page_limit {
+                break;
+            }
+            offset = offset.saturating_add(fetched);
+        }
+        Ok(all)
+    }
+
+    async fn export_all_active_entries(
+        &self,
+        bank: &str,
+    ) -> Result<Vec<ExistingCuratedSummary>, RegularizerError> {
+        let token = Self::read_token(&self.token_file)?;
+        let mut all = Vec::new();
+        let mut offset = 0usize;
+        loop {
+            let resp = self
+                .http
+                .get(format!("{}/v2/entries", self.base_url))
+                .query(&[
+                    ("bank", bank.to_owned()),
+                    ("limit", EXPORT_PAGE_SIZE.to_string()),
+                    ("offset", offset.to_string()),
+                ])
+                .bearer_auth(&token)
+                .send()
+                .await
+                .map_err(|err| RegularizerError::Sink {
+                    reason: format!("export request failed: {err}"),
+                })?;
+            if !resp.status().is_success() {
+                return Err(RegularizerError::Sink {
+                    reason: format!("GET /v2/entries returned HTTP {}", resp.status()),
+                });
+            }
+            let body: ListEntriesResponse =
+                resp.json().await.map_err(|err| RegularizerError::Sink {
+                    reason: format!("decode /v2/entries response: {err}"),
+                })?;
+            let fetched = body.entries.len();
+            all.extend(body.entries.into_iter().map(|e| ExistingCuratedSummary {
+                key: e.key,
+                value: e.value,
+                kind: e.kind,
+            }));
+            if fetched < EXPORT_PAGE_SIZE {
+                break;
+            }
+            offset = offset.saturating_add(fetched);
+        }
+        Ok(all)
     }
 }
 
@@ -390,17 +413,7 @@ impl CuratedSink for GatewayHttpSink {
         &'a self,
         curated_bank: &'a str,
     ) -> BoxFuture<'a, Result<Vec<ExistingCuratedSummary>, RegularizerError>> {
-        Box::pin(async move {
-            let entries = self.export_tier2_bank(curated_bank, 500).await?;
-            Ok(entries
-                .into_iter()
-                .map(|e| ExistingCuratedSummary {
-                    key: e.key,
-                    value: e.value,
-                    kind: e.kind,
-                })
-                .collect())
-        })
+        Box::pin(async move { self.export_all_active_entries(curated_bank).await })
     }
 
     fn upsert_and_supersede<'a>(
@@ -440,68 +453,52 @@ impl CuratedSink for GatewayHttpSink {
                 superseded_by: None,
             };
 
+            // Single atomic gateway transaction commits both upsert and optional supersession.
             let resp = self
                 .http
-                .post(format!("{}/v2/remember", self.base_url))
+                .post(format!("{}/v2/upsert-supersede", self.base_url))
                 .bearer_auth(&token)
-                .json(&remember_req)
+                .json(&json!({
+                    "entry": remember_req,
+                    "supersedes": write.supersedes,
+                }))
                 .send()
                 .await
                 .map_err(|err| RegularizerError::Sink {
-                    reason: format!("remember failed: {err}"),
+                    reason: format!("upsert-supersede failed: {err}"),
                 })?;
-            if !resp.status().is_success() {
-                let status = resp.status();
+            let status = resp.status();
+            if status == reqwest::StatusCode::FORBIDDEN {
+                return Err(RegularizerError::Store(
+                    memory_store::errors::MemoryStoreError::AccessDenied {
+                        bank: write.bank.clone(),
+                        op: "upsert-supersede",
+                    },
+                ));
+            }
+            if !status.is_success() {
                 let text = resp.text().await.unwrap_or_default();
+                let preview: String = text.chars().take(240).collect();
                 return Err(RegularizerError::Sink {
-                    reason: format!("POST /v2/remember HTTP {status}: {text}"),
+                    reason: format!("POST /v2/upsert-supersede HTTP {status}: {preview}"),
                 });
             }
-            let remembered: RememberResponse =
+            let outcome: UpsertSupersedeResponse =
                 resp.json().await.map_err(|err| RegularizerError::Sink {
-                    reason: format!("decode /v2/remember response: {err}"),
+                    reason: format!("decode /v2/upsert-supersede response: {err}"),
                 })?;
 
             // Fail closed if the gateway token was misconfigured with Authoritative trust.
-            if remembered.trust_tier == TrustTier::Authoritative {
+            if outcome.trust_tier == TrustTier::Authoritative {
                 return Err(RegularizerError::TrustCeilingExceeded {
                     requested: TrustTier::Authoritative,
                     ceiling: TrustTier::Trusted,
                 });
             }
 
-            let mut superseded = false;
-            if let Some(old_key) = write.supersedes.as_deref()
-                && old_key != write.key
-            {
-                let link_req = LinkRequest {
-                    run_id: Some(write.source_run_id.clone()),
-                    bank: write.bank.clone(),
-                    from_key: write.key.clone(),
-                    rel_type: RelType::Supersedes,
-                    to_bank: write.bank.clone(),
-                    to_key: old_key.to_owned(),
-                    source: write.source.clone(),
-                    revision: write.revision.clone(),
-                };
-                let link_resp = self
-                    .http
-                    .post(format!("{}/v2/link", self.base_url))
-                    .bearer_auth(&token)
-                    .json(&link_req)
-                    .send()
-                    .await
-                    .map_err(|err| RegularizerError::Sink {
-                        reason: format!("link failed: {err}"),
-                    })?;
-                if link_resp.status().is_success() {
-                    superseded = true;
-                }
-            }
-
             Ok(CuratedWriteOutcome {
-                stamped_trust: remembered.trust_tier,
-                superseded,
+                stamped_trust: outcome.trust_tier,
+                superseded: outcome.superseded,
             })
         })
     }
