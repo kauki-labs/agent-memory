@@ -289,6 +289,7 @@ fn build_gateway_http_client(
     let mut builder = reqwest::Client::builder()
         .use_rustls_tls()
         .https_only(https_only)
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(30));
     if let Some(ca_path) = ca_cert {
         let pem = std::fs::read(ca_path).map_err(|err| RegularizerError::InvalidConfig {

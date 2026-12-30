@@ -19,6 +19,7 @@ use memory_store::config::{DEFAULT_EMBED_DIM, StoreConfig};
 use rstest::rstest;
 use serde_json::json;
 use sqlx::postgres::PgPoolOptions;
+use tokio::io::{AsyncBufReadExt, BufReader};
 use uuid::Uuid;
 
 struct EphemeralPostgres {
@@ -711,30 +712,6 @@ async fn mint_token_should_retry_transient_connect_refused_until_gateway_accepts
     let addr = reserved.local_addr()?;
     drop(reserved);
 
-    let token_id = Uuid::new_v4();
-    let expected_bearer = format!("scoped-retry-token-{}", Uuid::new_v4().simple());
-    let bearer_for_srv = expected_bearer.clone();
-    let delayed_srv = tokio::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
-        let listener = tokio::net::TcpListener::bind(addr)
-            .await
-            .expect("bind delayed mock gateway");
-        let router = Router::new().route(
-            "/v2/tokens",
-            post(move || {
-                let bearer = bearer_for_srv.clone();
-                async move {
-                    Json(json!({
-                        "token_id": token_id,
-                        "bearer_token": bearer,
-                        "expires_at": Utc::now() + Duration::minutes(30),
-                    }))
-                }
-            }),
-        );
-        let _ = axum::serve(listener, router).await;
-    });
-
     let dir = PathBuf::from(format!("/tmp/amcron-retry-{}", Uuid::new_v4().simple()));
     std::fs::create_dir_all(&dir)?;
     let admin_tok = dir.join("admin.token");
@@ -742,7 +719,7 @@ async fn mint_token_should_retry_transient_connect_refused_until_gateway_accepts
     std::fs::write(&admin_tok, "test-admin-secret")?;
 
     let bin = env!("CARGO_BIN_EXE_memory-regularizer");
-    let out = tokio::process::Command::new(bin)
+    let mut child = tokio::process::Command::new(bin)
         .args([
             "mint-token",
             "--gateway-url",
@@ -756,18 +733,74 @@ async fn mint_token_should_retry_transient_connect_refused_until_gateway_accepts
             "--output-token",
             out_tok.to_str().context("out path")?,
         ])
-        .output()
-        .await
-        .context("invoke mint-token retry test")?;
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("spawn mint-token retry test")?;
 
-    delayed_srv.abort();
+    // Wait for the child to actually log its first connect-retry warning before binding the gateway,
+    // guaranteeing a no-retry implementation cannot pass via startup timing.
+    let stderr = child.stderr.take().context("capture child stderr")?;
+    let mut lines = BufReader::new(stderr).lines();
+    let mut stderr_log = String::new();
+    let saw_retry = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while let Ok(Some(line)) = lines.next_line().await {
+            stderr_log.push_str(&line);
+            stderr_log.push('\n');
+            if line.contains("transient gateway connect failure while minting token; retrying") {
+                return true;
+            }
+        }
+        false
+    })
+    .await
+    .unwrap_or(false);
+
+    let token_id = Uuid::new_v4();
+    let expected_bearer = format!("scoped-retry-token-{}", Uuid::new_v4().simple());
+    let bearer_for_srv = expected_bearer.clone();
+    let delayed_srv = if saw_retry {
+        let listener = tokio::net::TcpListener::bind(addr)
+            .await
+            .context("bind delayed mock gateway")?;
+        let router = Router::new().route(
+            "/v2/tokens",
+            post(move || {
+                let bearer = bearer_for_srv.clone();
+                async move {
+                    Json(json!({
+                        "token_id": token_id,
+                        "bearer_token": bearer,
+                        "expires_at": Utc::now() + Duration::minutes(30),
+                    }))
+                }
+            }),
+        );
+        Some(tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        }))
+    } else {
+        None
+    };
+
+    let status = child.wait().await.context("wait for mint-token")?;
+    while let Ok(Some(line)) = lines.next_line().await {
+        stderr_log.push_str(&line);
+        stderr_log.push('\n');
+    }
+    if let Some(srv) = delayed_srv {
+        srv.abort();
+    }
     let saved = std::fs::read_to_string(&out_tok).unwrap_or_default();
     let _ = std::fs::remove_dir_all(&dir);
 
     anyhow::ensure!(
-        out.status.success(),
-        "mint-token must retry transient ECONNREFUSED and succeed, got stderr={}",
-        String::from_utf8_lossy(&out.stderr)
+        saw_retry,
+        "mint-token never logged a connect-retry warning before exiting: {stderr_log}"
+    );
+    anyhow::ensure!(
+        status.success(),
+        "mint-token must retry transient ECONNREFUSED and succeed, got stderr={stderr_log}"
     );
     assert_eq!(saved.trim(), expected_bearer);
     Ok(())
