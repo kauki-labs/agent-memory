@@ -318,13 +318,10 @@ async fn gateway_should_complete_mcp_five_tool_lifecycle_and_increment_metrics()
 
     // 3. memory_remember (two entries) + memory_link
     for (key, val) in [
-        (
-            "kb:openbao",
-            "OpenBao seals via Cloudflare Worker transit key",
-        ),
+        ("kb:kms", "KMS seals storage via hardware transit key"),
         (
             "kb:netpol",
-            "kube-router enforces NetworkPolicy on kauki-apps",
+            "NetworkPolicy controller enforces egress rules on apps-cluster",
         ),
     ] {
         let rem: Value = client
@@ -365,7 +362,7 @@ async fn gateway_should_complete_mcp_five_tool_lifecycle_and_increment_metrics()
                 "name": "memory_link",
                 "arguments": {
                     "bank": "infra/repo-docs",
-                    "from_key": "kb:openbao",
+                    "from_key": "kb:kms",
                     "rel_type": "references",
                     "to_bank": "infra/repo-docs",
                     "to_key": "kb:netpol",
@@ -392,7 +389,7 @@ async fn gateway_should_complete_mcp_five_tool_lifecycle_and_increment_metrics()
             "params": {
                 "name": "memory_recall",
                 "arguments": {
-                    "query": "Cloudflare Worker transit key",
+                    "query": "hardware transit key",
                     "expand_hops": 1,
                     "limit": 3
                 }
@@ -408,7 +405,7 @@ async fn gateway_should_complete_mcp_five_tool_lifecycle_and_increment_metrics()
     assert!(framed_text.contains(DATA_BOUNDARY_BANNER));
     assert_eq!(
         rec["result"]["structuredContent"]["entries"][0]["key"],
-        "kb:openbao"
+        "kb:kms"
     );
     assert_eq!(
         rec["result"]["structuredContent"]["entries"][0]["links"][0]["to_key"],
@@ -427,7 +424,7 @@ async fn gateway_should_complete_mcp_five_tool_lifecycle_and_increment_metrics()
                 "name": "memory_forget",
                 "arguments": {
                     "bank": "infra/repo-docs",
-                    "key": "kb:openbao"
+                    "key": "kb:kms"
                 }
             }
         }))

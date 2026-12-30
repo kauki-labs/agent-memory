@@ -48,7 +48,7 @@ async fn embed_service_should_return_deterministic_normalized_384_dim_vectors() 
     assert_eq!(health.dimensions, DEFAULT_EMBED_DIM);
 
     let chunks: Vec<String> = (0..16)
-        .map(|i| format!("kauki-apps cluster document chunk {i} describing openbao unseal transit"))
+        .map(|i| format!("cluster document chunk {i} describing kms unseal transit"))
         .collect();
     let payload = json!({
         "model": DEFAULT_MODEL_ID,
