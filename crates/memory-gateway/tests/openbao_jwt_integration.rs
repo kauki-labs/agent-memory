@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::net::TcpListener as StdTcpListener;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -136,8 +136,10 @@ impl Drop for EphemeralPostgres {
 #[derive(Clone)]
 struct MockOpenBaoState {
     keys: Arc<RwLock<HashMap<String, String>>>,
+    keys_redirect_url: Arc<RwLock<Option<String>>>,
     revocations: Arc<RwLock<Vec<String>>>,
     revocation_status: Arc<AtomicU16>,
+    evil_hits: Arc<AtomicU64>,
 }
 
 async fn mock_openbao_k8s_login() -> impl IntoResponse {
@@ -155,6 +157,15 @@ async fn mock_openbao_transit_keys(
     State(state): State<MockOpenBaoState>,
     Path(key_name): Path<String>,
 ) -> impl IntoResponse {
+    if let Some(ref target) = *state.keys_redirect_url.read().unwrap() {
+        return (
+            StatusCode::FOUND,
+            [(axum::http::header::LOCATION, target.clone())],
+            Json(json!({"redirect": target})),
+        )
+            .into_response();
+    }
+
     let keys_guard = state.keys.read().unwrap();
     let mut keys_map = serde_json::Map::new();
     for (k, pubkey) in keys_guard.iter() {
@@ -174,6 +185,12 @@ async fn mock_openbao_transit_keys(
             "keys": keys_map
         }
     }))
+    .into_response()
+}
+
+async fn mock_openbao_evil(State(state): State<MockOpenBaoState>) -> impl IntoResponse {
+    state.evil_hits.fetch_add(1, Ordering::SeqCst);
+    StatusCode::OK
 }
 
 async fn mock_openbao_revocations(State(state): State<MockOpenBaoState>) -> impl IntoResponse {
@@ -213,8 +230,10 @@ impl MockOpenBao {
     async fn start() -> anyhow::Result<Self> {
         let state = MockOpenBaoState {
             keys: Arc::new(RwLock::new(HashMap::new())),
+            keys_redirect_url: Arc::new(RwLock::new(None)),
             revocations: Arc::new(RwLock::new(Vec::new())),
             revocation_status: Arc::new(AtomicU16::new(200)),
+            evil_hits: Arc::new(AtomicU64::new(0)),
         };
 
         let app = Router::new()
@@ -224,6 +243,7 @@ impl MockOpenBao {
                 "/v1/broker/metadata/revocations/memory",
                 axum::routing::any(mock_openbao_revocations),
             )
+            .route("/v1/evil", get(mock_openbao_evil))
             .with_state(state.clone());
 
         let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -248,7 +268,7 @@ impl MockOpenBao {
 
 struct TestHarness {
     _pg: EphemeralPostgres,
-    _openbao: MockOpenBao,
+    openbao: MockOpenBao,
     openbao_state: MockOpenBaoState,
     verifier: Arc<OpenBaoJwtVerifier>,
     human_url: String,
@@ -342,7 +362,7 @@ async fn spawn_jwt_test_harness(
 
     Ok(TestHarness {
         _pg: pg,
-        _openbao: openbao,
+        openbao,
         openbao_state,
         verifier,
         human_url: format!("http://{human_addr}"),
@@ -350,6 +370,20 @@ async fn spawn_jwt_test_harness(
         admin_token,
         _shutdown: vec![tx_emb, tx_h, tx_s],
     })
+}
+
+fn create_test_jwt_with_payload(signing_key: &SigningKey, kid: &str, payload: Value) -> String {
+    let header = json!({
+        "alg": "EdDSA",
+        "typ": "JWT",
+        "kid": kid,
+    });
+    let b64_header = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&header).unwrap());
+    let b64_payload = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&payload).unwrap());
+    let signing_input = format!("{b64_header}.{b64_payload}");
+    let sig = signing_key.sign(signing_input.as_bytes());
+    let b64_sig = URL_SAFE_NO_PAD.encode(sig.to_bytes());
+    format!("{signing_input}.{b64_sig}")
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -364,11 +398,6 @@ fn create_test_jwt(
     iat: i64,
     exp: i64,
 ) -> String {
-    let header = json!({
-        "alg": "EdDSA",
-        "typ": "JWT",
-        "kid": kid,
-    });
     let payload = json!({
         "iss": "openbao:memory-token",
         "aud": aud,
@@ -379,13 +408,7 @@ fn create_test_jwt(
         "iat": iat,
         "exp": exp,
     });
-
-    let b64_header = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&header).unwrap());
-    let b64_payload = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&payload).unwrap());
-    let signing_input = format!("{b64_header}.{b64_payload}");
-    let sig = signing_key.sign(signing_input.as_bytes());
-    let b64_sig = URL_SAFE_NO_PAD.encode(sig.to_bytes());
-    format!("{signing_input}.{b64_sig}")
+    create_test_jwt_with_payload(signing_key, kid, payload)
 }
 
 #[tokio::test]
@@ -976,6 +999,158 @@ async fn openbao_jwt_should_reject_expired_jwt_with_401_when_expired() -> anyhow
         .text()
         .await?;
     assert!(metrics_resp.contains("memory_jwt_rejected_total{reason=\"expired\"} 1"));
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn openbao_jwt_should_refuse_redirect_and_fail_closed_when_openbao_returns_302()
+-> anyhow::Result<()> {
+    let harness = spawn_jwt_test_harness(2, 15).await?;
+    let evil_url = format!("{}/v1/evil", harness.openbao.url);
+    *harness.openbao_state.keys_redirect_url.write().unwrap() = Some(evil_url);
+
+    // Attempt to refresh keys while OpenBao returns 302 Found redirect
+    let refresh_res = harness.verifier.refresh_keys().await;
+    assert!(
+        refresh_res.is_err(),
+        "verifier should fail closed on HTTP 302 redirect"
+    );
+    assert_eq!(
+        harness.openbao_state.evil_hits.load(Ordering::SeqCst),
+        0,
+        "client must not follow redirect"
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn openbao_jwt_should_reject_invalid_bank_names_with_401_when_claims_invalid()
+-> anyhow::Result<()> {
+    let harness = spawn_jwt_test_harness(2, 15).await?;
+    let client = reqwest::Client::new();
+
+    let signing_key = SigningKey::from_bytes(&[1u8; 32]);
+    let pubkey_b64 = STANDARD.encode(signing_key.verifying_key().as_bytes());
+    harness
+        .openbao_state
+        .keys
+        .write()
+        .unwrap()
+        .insert("1".to_owned(), pubkey_b64);
+    harness.verifier.refresh_keys().await?;
+    harness
+        .verifier
+        .sync_revocations_once(&memory_gateway::metrics::GatewayMetrics::default())
+        .await?;
+
+    let now = chrono::Utc::now().timestamp();
+
+    // 1. Path traversal: "../../etc"
+    let jwt_traversal = create_test_jwt(
+        &signing_key,
+        "v1",
+        "spiffe://kauki.xyz/runner/attacker",
+        "jti-traversal",
+        "untrusted",
+        "memory-sandbox",
+        json!([{"bank": "../../etc", "mode": "ro"}]),
+        now,
+        now + 300,
+    );
+
+    let resp_traversal = client
+        .post(format!("{}/mcp", harness.sandbox_url))
+        .bearer_auth(&jwt_traversal)
+        .json(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}))
+        .send()
+        .await?;
+    assert_eq!(resp_traversal.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    // 2. Whitespace: "org/ bad"
+    let jwt_whitespace = create_test_jwt(
+        &signing_key,
+        "v1",
+        "spiffe://kauki.xyz/runner/attacker",
+        "jti-whitespace",
+        "untrusted",
+        "memory-sandbox",
+        json!([{"bank": "org/ bad", "mode": "ro"}]),
+        now,
+        now + 300,
+    );
+
+    let resp_whitespace = client
+        .post(format!("{}/mcp", harness.sandbox_url))
+        .bearer_auth(&jwt_whitespace)
+        .json(&json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}))
+        .send()
+        .await?;
+    assert_eq!(resp_whitespace.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    let metrics_resp = client
+        .get(format!("{}/metrics", harness.human_url))
+        .bearer_auth(&harness.admin_token)
+        .send()
+        .await?
+        .text()
+        .await?;
+    assert!(metrics_resp.contains("memory_jwt_rejected_total{reason=\"invalid_claims\"} 2"));
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn openbao_jwt_should_reject_future_nbf_with_401_when_not_yet_valid() -> anyhow::Result<()> {
+    let harness = spawn_jwt_test_harness(2, 15).await?;
+    let client = reqwest::Client::new();
+
+    let signing_key = SigningKey::from_bytes(&[1u8; 32]);
+    let pubkey_b64 = STANDARD.encode(signing_key.verifying_key().as_bytes());
+    harness
+        .openbao_state
+        .keys
+        .write()
+        .unwrap()
+        .insert("1".to_owned(), pubkey_b64);
+    harness.verifier.refresh_keys().await?;
+    harness
+        .verifier
+        .sync_revocations_once(&memory_gateway::metrics::GatewayMetrics::default())
+        .await?;
+
+    let now = chrono::Utc::now().timestamp();
+    // nbf set 60s in the future
+    let payload = json!({
+        "iss": "openbao:memory-token",
+        "aud": "memory-sandbox",
+        "sub": "spiffe://kauki.xyz/runner/future",
+        "jti": "jti-future-nbf",
+        "trust_stamp": "untrusted",
+        "mounts": [{"bank": "scratch", "mode": "ro"}],
+        "iat": now,
+        "nbf": now + 60,
+        "exp": now + 300,
+    });
+    let jwt_nbf = create_test_jwt_with_payload(&signing_key, "v1", payload);
+
+    let resp = client
+        .post(format!("{}/mcp", harness.sandbox_url))
+        .bearer_auth(&jwt_nbf)
+        .json(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}))
+        .send()
+        .await?;
+    assert_eq!(resp.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    let metrics_resp = client
+        .get(format!("{}/metrics", harness.human_url))
+        .bearer_auth(&harness.admin_token)
+        .send()
+        .await?
+        .text()
+        .await?;
+    assert!(metrics_resp.contains("memory_jwt_rejected_total{reason=\"invalid_claims\"} 1"));
 
     Ok(())
 }

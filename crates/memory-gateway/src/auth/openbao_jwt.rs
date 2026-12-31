@@ -12,6 +12,7 @@ use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use memory_proto::{BankMount, CallerIdentity, MountMode, TrustTier};
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
+use zeroize::Zeroizing;
 
 use crate::errors::GatewayError;
 use crate::metrics::GatewayMetrics;
@@ -115,6 +116,9 @@ pub struct OpenBaoMemoryJwtClaims {
     pub iat: i64,
     /// Expiration timestamp in epoch seconds.
     pub exp: i64,
+    /// Optional not-before timestamp in epoch seconds.
+    #[serde(default)]
+    pub nbf: Option<u64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -126,10 +130,19 @@ struct JwtHeader {
     kid: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 struct ClientTokenInfo {
-    token: String,
+    token: Zeroizing<String>,
     expires_at: Instant,
+}
+
+impl std::fmt::Debug for ClientTokenInfo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClientTokenInfo")
+            .field("token", &"[REDACTED]")
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
 }
 
 #[derive(Debug, Default)]
@@ -146,8 +159,17 @@ pub struct OpenBaoJwtVerifier {
     last_key_refresh: Arc<Mutex<Option<Instant>>>,
     revocation_state: Arc<RwLock<RevocationState>>,
     client_token: Arc<RwLock<Option<ClientTokenInfo>>>,
-    initial_client_token: Option<String>,
+    initial_client_token: Option<Zeroizing<String>>,
     shutdown: CancellationToken,
+}
+
+impl std::fmt::Debug for OpenBaoJwtVerifier {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OpenBaoJwtVerifier")
+            .field("config", &self.config)
+            .field("client_token", &"[REDACTED]")
+            .finish()
+    }
 }
 
 impl OpenBaoJwtVerifier {
@@ -156,7 +178,10 @@ impl OpenBaoJwtVerifier {
         config: OpenBaoJwtConfig,
         client_token: Option<String>,
     ) -> Result<Self, GatewayError> {
-        let mut client_builder = reqwest::Client::builder().timeout(Duration::from_secs(10));
+        let mut client_builder = reqwest::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy();
 
         if let Some(ref ca_file) = config.openbao_ca_file {
             let pem_bytes = std::fs::read(ca_file).map_err(|e| {
@@ -176,19 +201,20 @@ impl OpenBaoJwtVerifier {
             GatewayError::BackendUnavailable(format!("failed to build reqwest client: {e}"))
         })?;
 
+        let initial_token = client_token.map(Zeroizing::new);
         let verifier = Self {
             config,
             client,
             keys: Arc::new(RwLock::new(HashMap::new())),
             last_key_refresh: Arc::new(Mutex::new(None)),
             revocation_state: Arc::new(RwLock::new(RevocationState::default())),
-            client_token: Arc::new(RwLock::new(client_token.as_ref().map(|tok| {
+            client_token: Arc::new(RwLock::new(initial_token.as_ref().map(|tok| {
                 ClientTokenInfo {
                     token: tok.clone(),
                     expires_at: Instant::now() + Duration::from_secs(3600),
                 }
             }))),
-            initial_client_token: client_token,
+            initial_client_token: initial_token,
             shutdown: CancellationToken::new(),
         };
 
@@ -202,7 +228,7 @@ impl OpenBaoJwtVerifier {
     }
 
     /// Obtain a valid OpenBao client token, logging in via K8s auth if necessary.
-    async fn get_client_token(&self) -> Result<String, GatewayError> {
+    async fn get_client_token(&self) -> Result<Zeroizing<String>, GatewayError> {
         if let Some(ref initial) = self.initial_client_token {
             return Ok(initial.clone());
         }
@@ -223,6 +249,7 @@ impl OpenBaoJwtVerifier {
                     self.config.openbao_sa_token_file
                 ))
             })?;
+        let sa_token = Zeroizing::new(sa_token);
 
         let login_url = format!("{}/v1/auth/kubernetes/login", self.config.openbao_addr);
         let resp = self
@@ -252,14 +279,10 @@ impl OpenBaoJwtVerifier {
             GatewayError::BackendUnavailable(format!("failed to parse OpenBao login JSON: {e}"))
         })?;
 
-        let token = val["auth"]["client_token"]
-            .as_str()
-            .ok_or_else(|| {
-                GatewayError::BackendUnavailable(
-                    "OpenBao login missing auth.client_token".to_owned(),
-                )
-            })?
-            .to_owned();
+        let token_str = val["auth"]["client_token"].as_str().ok_or_else(|| {
+            GatewayError::BackendUnavailable("OpenBao login missing auth.client_token".to_owned())
+        })?;
+        let token = Zeroizing::new(token_str.to_owned());
 
         let lease_duration = val["auth"]["lease_duration"].as_u64().unwrap_or(3600);
         let expires_at = Instant::now() + Duration::from_secs((lease_duration * 4) / 5);
@@ -308,7 +331,7 @@ impl OpenBaoJwtVerifier {
         let resp = self
             .client
             .get(&keys_url)
-            .header("X-Vault-Token", &token)
+            .header("X-Vault-Token", token.as_str())
             .send()
             .await
             .map_err(|e| {
@@ -406,7 +429,7 @@ impl OpenBaoJwtVerifier {
                 Method::from_bytes(b"LIST").unwrap_or(Method::GET),
                 &revocations_url,
             )
-            .header("X-Vault-Token", &token);
+            .header("X-Vault-Token", token.as_str());
 
         let resp = match req.send().await {
             Ok(r) => r,
@@ -731,7 +754,7 @@ impl OpenBaoJwtVerifier {
 
         let mut parsed_mounts = Vec::with_capacity(claims.mounts.len());
         for m in claims.mounts {
-            if m.bank.is_empty() || m.bank.len() > 128 {
+            if !is_valid_bank_name(&m.bank) {
                 metrics.record_jwt_rejected("invalid_claims");
                 return Err(GatewayError::Unauthenticated(format!(
                     "invalid mount bank '{}'",
@@ -757,6 +780,17 @@ impl OpenBaoJwtVerifier {
             return Err(GatewayError::Unauthenticated(
                 "jwt iat timestamp is more than 60s in the future".to_owned(),
             ));
+        }
+
+        if let Some(nbf) = claims.nbf
+            && (now + 5) < nbf as i64
+        {
+            metrics.record_jwt_rejected("invalid_claims");
+            return Err(GatewayError::Unauthenticated(format!(
+                "jwt not yet valid: now + 5s leeway ({}) < nbf ({})",
+                now + 5,
+                nbf
+            )));
         }
 
         if now > claims.exp + 5 {
@@ -856,4 +890,70 @@ fn parse_ed25519_public_key(raw_str: &str) -> Result<VerifyingKey, GatewayError>
 
     VerifyingKey::from_bytes(&key_bytes)
         .map_err(|e| GatewayError::InvalidInput(format!("invalid ed25519 public key bytes: {e}")))
+}
+
+/// Validate bank name strictly against ^[a-zA-Z0-9][a-zA-Z0-9._/-]{0,127}$
+/// and explicitly reject ".." segments (no path traversal, no whitespace, no leading/trailing slash or empty segment).
+fn is_valid_bank_name(bank: &str) -> bool {
+    if bank.is_empty() || bank.len() > 128 {
+        return false;
+    }
+    let bytes = bank.as_bytes();
+    if !bytes[0].is_ascii_alphanumeric() {
+        return false;
+    }
+    if bytes[bytes.len() - 1] == b'/' {
+        return false;
+    }
+    for &b in bytes {
+        if !b.is_ascii_alphanumeric() && b != b'.' && b != b'_' && b != b'/' && b != b'-' {
+            return false;
+        }
+    }
+    for seg in bank.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bank_name_validation_rules() {
+        // Valid bank names
+        assert!(is_valid_bank_name("default"));
+        assert!(is_valid_bank_name("org/project-1.0_alpha"));
+        assert!(is_valid_bank_name("a"));
+        assert!(is_valid_bank_name("bank1/sub2/leaf3"));
+
+        // Invalid bank names
+        assert!(!is_valid_bank_name(""));
+        assert!(!is_valid_bank_name("../../etc"));
+        assert!(!is_valid_bank_name("org/ bad"));
+        assert!(!is_valid_bank_name("/leading"));
+        assert!(!is_valid_bank_name("trailing/"));
+        assert!(!is_valid_bank_name("empty//segment"));
+        assert!(!is_valid_bank_name("path/../traversal"));
+        assert!(!is_valid_bank_name("."));
+        assert!(!is_valid_bank_name(".."));
+        assert!(!is_valid_bank_name("a/./b"));
+        assert!(!is_valid_bank_name("special@char"));
+        assert!(!is_valid_bank_name(&"a".repeat(129)));
+    }
+
+    #[test]
+    fn client_token_debug_does_not_leak_secret() {
+        let secret = "s.secret_token_12345";
+        let info = ClientTokenInfo {
+            token: Zeroizing::new(secret.to_owned()),
+            expires_at: Instant::now(),
+        };
+        let debug_str = format!("{info:?}");
+        assert!(!debug_str.contains(secret));
+        assert!(debug_str.contains("[REDACTED]"));
+    }
 }
