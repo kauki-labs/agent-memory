@@ -125,17 +125,20 @@ impl GatewayMetrics {
     pub fn record_jwt_rejected(&self, reason: &str) {
         match reason {
             "invalid_format" => {
-                self.jwt_rejected_invalid_format.fetch_add(1, Ordering::Relaxed);
+                self.jwt_rejected_invalid_format
+                    .fetch_add(1, Ordering::Relaxed);
             }
             "invalid_alg" => {
-                self.jwt_rejected_invalid_alg.fetch_add(1, Ordering::Relaxed);
+                self.jwt_rejected_invalid_alg
+                    .fetch_add(1, Ordering::Relaxed);
             }
             "invalid_signature" => {
                 self.jwt_rejected_invalid_signature
                     .fetch_add(1, Ordering::Relaxed);
             }
             "unknown_kid" => {
-                self.jwt_rejected_unknown_kid.fetch_add(1, Ordering::Relaxed);
+                self.jwt_rejected_unknown_kid
+                    .fetch_add(1, Ordering::Relaxed);
             }
             "invalid_claims" => {
                 self.jwt_rejected_invalid_claims
@@ -152,7 +155,8 @@ impl GatewayMetrics {
                     .fetch_add(1, Ordering::Relaxed);
             }
             _ => {
-                self.jwt_rejected_invalid_format.fetch_add(1, Ordering::Relaxed);
+                self.jwt_rejected_invalid_format
+                    .fetch_add(1, Ordering::Relaxed);
             }
         }
     }

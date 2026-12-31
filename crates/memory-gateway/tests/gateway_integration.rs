@@ -175,6 +175,7 @@ async fn spawn_test_stack() -> anyhow::Result<TestStack> {
         tls_key_file: None,
         spiffe_ca_file: None,
         insecure_loopback: true,
+        openbao_jwt: None,
     };
     gw_cfg.validate()?;
 
@@ -701,6 +702,7 @@ async fn gateway_should_enforce_spiffe_mtls_allowlist_on_token_minting() -> anyh
         tls_key_file: Some(srv_key_path.clone()),
         spiffe_ca_file: Some(ca_path.clone()),
         insecure_loopback: false,
+        openbao_jwt: None,
     };
     cfg.validate()?;
 
@@ -888,6 +890,7 @@ fn gateway_config_should_fail_closed_when_non_loopback_lacks_tls() {
         tls_key_file: None,
         spiffe_ca_file: None,
         insecure_loopback: true,
+        openbao_jwt: None,
     };
     assert!(cfg.validate().is_err());
 }
