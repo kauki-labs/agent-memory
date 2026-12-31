@@ -5,6 +5,11 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+use crate::auth::openbao_jwt::{
+    DEFAULT_OPENBAO_BROKER_MOUNT, DEFAULT_OPENBAO_K8S_ROLE, DEFAULT_OPENBAO_REVOCATIONS_PREFIX,
+    DEFAULT_OPENBAO_SA_TOKEN_FILE, DEFAULT_OPENBAO_TRANSIT_KEY, DEFAULT_OPENBAO_TRANSIT_MOUNT,
+    DEFAULT_REVOCATION_MAX_STALE_SECS, DEFAULT_REVOCATION_POLL_SECS, OpenBaoJwtConfig,
+};
 use crate::errors::GatewayError;
 
 /// Default human/admin listener address (`:8443`).
@@ -49,6 +54,8 @@ pub struct GatewayConfig {
     pub spiffe_ca_file: Option<PathBuf>,
     /// Explicitly permits plaintext HTTP ONLY on loopback addresses (`127.0.0.1` / `::1`) for tests.
     pub insecure_loopback: bool,
+    /// Optional OpenBao Ed25519 JWT verifier configuration (enabled when `OPENBAO_ADDR` is set).
+    pub openbao_jwt: Option<OpenBaoJwtConfig>,
 }
 
 impl GatewayConfig {
@@ -74,6 +81,18 @@ impl GatewayConfig {
             return Err(GatewayError::InvalidInput(
                 "HUMAN_BIND_ADDR and SANDBOX_BIND_ADDR must be distinct ports".to_owned(),
             ));
+        }
+        if let Some(ref jwt_cfg) = self.openbao_jwt {
+            let addr = &jwt_cfg.openbao_addr;
+            let is_https = addr.starts_with("https://");
+            let is_loopback =
+                addr.starts_with("http://127.0.0.1") || addr.starts_with("http://localhost");
+            if !is_https && !(is_loopback && (self.insecure_loopback || cfg!(test))) {
+                return Err(GatewayError::InvalidInput(
+                    "OPENBAO_ADDR must use https:// (http:// is only permitted for loopback in tests/insecure_loopback mode)"
+                        .to_owned(),
+                ));
+            }
         }
         Ok(())
     }
@@ -134,6 +153,55 @@ impl GatewayConfig {
             Ok("1" | "true" | "TRUE")
         );
 
+        let openbao_jwt = if let Ok(openbao_addr) = std::env::var("OPENBAO_ADDR")
+            && !openbao_addr.trim().is_empty()
+        {
+            let openbao_ca_file = std::env::var("OPENBAO_CA_FILE")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .map(PathBuf::from);
+            let openbao_sa_token_file = std::env::var("OPENBAO_SA_TOKEN_FILE")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(DEFAULT_OPENBAO_SA_TOKEN_FILE));
+            let openbao_k8s_role = std::env::var("OPENBAO_K8S_ROLE")
+                .unwrap_or_else(|_| DEFAULT_OPENBAO_K8S_ROLE.to_owned());
+            let openbao_transit_mount = std::env::var("OPENBAO_TRANSIT_MOUNT")
+                .unwrap_or_else(|_| DEFAULT_OPENBAO_TRANSIT_MOUNT.to_owned());
+            let openbao_transit_key = std::env::var("OPENBAO_TRANSIT_KEY")
+                .unwrap_or_else(|_| DEFAULT_OPENBAO_TRANSIT_KEY.to_owned());
+            let openbao_broker_mount = std::env::var("OPENBAO_BROKER_MOUNT")
+                .unwrap_or_else(|_| DEFAULT_OPENBAO_BROKER_MOUNT.to_owned());
+            let openbao_revocations_prefix = std::env::var("OPENBAO_REVOCATIONS_PREFIX")
+                .unwrap_or_else(|_| DEFAULT_OPENBAO_REVOCATIONS_PREFIX.to_owned());
+            let revocation_poll_secs = std::env::var("REVOCATION_POLL_SECS")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                .filter(|&v| v > 0)
+                .unwrap_or(DEFAULT_REVOCATION_POLL_SECS);
+            let revocation_max_stale_secs = std::env::var("REVOCATION_MAX_STALE_SECS")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                .filter(|&v| v > 0)
+                .unwrap_or(DEFAULT_REVOCATION_MAX_STALE_SECS);
+
+            Some(OpenBaoJwtConfig {
+                openbao_addr: openbao_addr.trim().to_owned(),
+                openbao_ca_file,
+                openbao_sa_token_file,
+                openbao_k8s_role,
+                openbao_transit_mount,
+                openbao_transit_key,
+                openbao_broker_mount,
+                openbao_revocations_prefix,
+                revocation_poll_secs,
+                revocation_max_stale_secs,
+            })
+        } else {
+            None
+        };
+
         let cfg = Self {
             human_bind_addr,
             sandbox_bind_addr,
@@ -147,6 +215,7 @@ impl GatewayConfig {
             tls_key_file,
             spiffe_ca_file,
             insecure_loopback,
+            openbao_jwt,
         };
         cfg.validate()?;
         Ok(cfg)
