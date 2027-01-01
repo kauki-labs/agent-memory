@@ -1486,7 +1486,7 @@ async fn openbao_jwt_should_reject_crit_header_with_401() -> anyhow::Result<()> 
         .await?
         .text()
         .await?;
-    assert!(metrics_resp.contains("memory_jwt_rejected_total{reason=\"invalid_format\"}"));
+    assert!(metrics_resp.contains("memory_jwt_rejected_total{reason=\"invalid_format\"} 1"));
 
     Ok(())
 }
@@ -1541,7 +1541,7 @@ async fn openbao_jwt_should_reject_duplicate_banks_with_401() -> anyhow::Result<
         .await?
         .text()
         .await?;
-    assert!(metrics_resp.contains("memory_jwt_rejected_total{reason=\"invalid_claims\"}"));
+    assert!(metrics_resp.contains("memory_jwt_rejected_total{reason=\"invalid_claims\"} 1"));
 
     Ok(())
 }

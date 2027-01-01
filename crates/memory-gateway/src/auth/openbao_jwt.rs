@@ -876,7 +876,7 @@ impl OpenBaoJwtVerifier {
         }
 
         if let Some(nbf) = claims.nbf
-            && (now + 5) < nbf as i64
+            && u64::try_from(now.saturating_add(5)).unwrap_or(0) < nbf
         {
             metrics.record_jwt_rejected("invalid_claims");
             return Err(GatewayError::Unauthenticated(format!(
