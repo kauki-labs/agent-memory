@@ -48,6 +48,8 @@ pub const DEFAULT_REVOCATION_MAX_STALE_SECS: u64 = 15;
 pub struct OpenBaoJwtConfig {
     /// OpenBao base URL (must be `https://`, except loopback in tests).
     pub openbao_addr: String,
+    /// Optional host override for DNS resolution while preserving TLS SNI and Host verification.
+    pub openbao_resolve_host: Option<String>,
     /// Optional CA bundle path for verified TLS to OpenBao.
     pub openbao_ca_file: Option<PathBuf>,
     /// Projected K8s SA token path for Kubernetes auth login.
@@ -76,6 +78,7 @@ impl OpenBaoJwtConfig {
     pub fn new(openbao_addr: impl Into<String>) -> Self {
         Self {
             openbao_addr: openbao_addr.into(),
+            openbao_resolve_host: None,
             openbao_ca_file: None,
             openbao_sa_token_file: PathBuf::from(DEFAULT_OPENBAO_SA_TOKEN_FILE),
             openbao_k8s_role: DEFAULT_OPENBAO_K8S_ROLE.to_owned(),
@@ -158,6 +161,42 @@ struct RevocationState {
     last_sync: Option<Instant>,
 }
 
+/// Custom DNS resolver overriding resolution for target host while preserving TLS SNI and Host header.
+#[derive(Debug, Clone)]
+pub struct HostOverrideResolver {
+    target_host: String,
+    resolve_host: String,
+}
+
+impl HostOverrideResolver {
+    /// Create a resolver that maps `target_host` to `resolve_host`.
+    #[must_use]
+    pub fn new(target_host: impl Into<String>, resolve_host: impl Into<String>) -> Self {
+        Self {
+            target_host: target_host.into(),
+            resolve_host: resolve_host.into(),
+        }
+    }
+}
+
+impl reqwest::dns::Resolve for HostOverrideResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = if name.as_str().eq_ignore_ascii_case(&self.target_host) {
+            self.resolve_host.clone()
+        } else {
+            name.as_str().to_owned()
+        };
+
+        Box::pin(async move {
+            let addrs = tokio::net::lookup_host((host, 0))
+                .await
+                .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
+            let boxed: reqwest::dns::Addrs = Box::new(addrs);
+            Ok(boxed)
+        })
+    }
+}
+
 /// Verifier and revocation cache for OpenBao-minted Ed25519 JWTs.
 pub struct OpenBaoJwtVerifier {
     config: OpenBaoJwtConfig,
@@ -204,6 +243,28 @@ impl OpenBaoJwtVerifier {
                 ))
             })?;
             client_builder = client_builder.add_root_certificate(cert);
+        }
+
+        if let Some(ref resolve_host) = config.openbao_resolve_host {
+            let parsed_addr = url::Url::parse(&config.openbao_addr).map_err(|e| {
+                GatewayError::InvalidInput(format!(
+                    "invalid OPENBAO_ADDR '{}': {e}",
+                    config.openbao_addr
+                ))
+            })?;
+            let target_host = parsed_addr
+                .host_str()
+                .ok_or_else(|| {
+                    GatewayError::InvalidInput(format!(
+                        "OPENBAO_ADDR '{}' missing host",
+                        config.openbao_addr
+                    ))
+                })?
+                .to_owned();
+            client_builder = client_builder.dns_resolver(Arc::new(HostOverrideResolver::new(
+                target_host,
+                resolve_host.clone(),
+            )));
         }
 
         let client = client_builder.build().map_err(|e| {
