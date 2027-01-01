@@ -142,6 +142,7 @@ struct MockOpenBaoState {
     keys_delay_ms: Arc<AtomicU64>,
     revocations: Arc<RwLock<Vec<String>>>,
     revocation_status: Arc<AtomicU16>,
+    revocation_raw_override: Arc<RwLock<Option<Value>>>,
     evil_hits: Arc<AtomicU64>,
 }
 
@@ -202,6 +203,10 @@ async fn mock_openbao_evil(State(state): State<MockOpenBaoState>) -> impl IntoRe
 }
 
 async fn mock_openbao_revocations(State(state): State<MockOpenBaoState>) -> impl IntoResponse {
+    if let Some(raw) = state.revocation_raw_override.read().unwrap().clone() {
+        return (StatusCode::OK, Json(raw));
+    }
+
     let status = state.revocation_status.load(Ordering::Relaxed);
     if status != 200 {
         return (
@@ -242,6 +247,7 @@ impl MockOpenBao {
             keys_delay_ms: Arc::new(AtomicU64::new(0)),
             revocations: Arc::new(RwLock::new(Vec::new())),
             revocation_status: Arc::new(AtomicU16::new(200)),
+            revocation_raw_override: Arc::new(RwLock::new(None)),
             evil_hits: Arc::new(AtomicU64::new(0)),
         };
 
@@ -1257,6 +1263,102 @@ async fn openbao_jwt_should_serialize_concurrent_key_refreshes_and_both_succeed(
 
     assert_eq!(resp_a.status(), reqwest::StatusCode::OK);
     assert_eq!(resp_b.status(), reqwest::StatusCode::OK);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn openbao_jwt_should_preserve_revocations_on_malformed_200_response() -> anyhow::Result<()> {
+    let harness = spawn_jwt_test_harness(2, 15).await?;
+    let client = reqwest::Client::new();
+    let metrics = GatewayMetrics::default();
+
+    let signing_key = SigningKey::from_bytes(&[1u8; 32]);
+    let pubkey_b64 = STANDARD.encode(signing_key.verifying_key().as_bytes());
+    harness
+        .openbao_state
+        .keys
+        .write()
+        .unwrap()
+        .insert("1".to_owned(), pubkey_b64);
+    harness.verifier.refresh_keys().await?;
+
+    harness
+        .openbao_state
+        .revocations
+        .write()
+        .unwrap()
+        .push("jti-revoked-keep".to_owned());
+    harness.verifier.sync_revocations_once(&metrics).await?;
+
+    let now = Utc::now().timestamp();
+    let jwt = create_test_jwt(
+        &signing_key,
+        "v1",
+        "spiffe://kauki.xyz/runner/run-malformed",
+        "jti-revoked-keep",
+        "untrusted",
+        "memory-sandbox",
+        json!([{"bank": "scratch", "mode": "ro"}]),
+        now,
+        now + 300,
+    );
+
+    // Revoked token is rejected initially
+    let resp = client
+        .post(format!("{}/mcp", harness.sandbox_url))
+        .bearer_auth(&jwt)
+        .json(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}))
+        .send()
+        .await?;
+    assert_eq!(resp.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    // Malformed 200 {} must fail sync and keep the cached revocation intact
+    *harness
+        .openbao_state
+        .revocation_raw_override
+        .write()
+        .unwrap() = Some(json!({}));
+    assert!(
+        harness
+            .verifier
+            .sync_revocations_once(&metrics)
+            .await
+            .is_err()
+    );
+
+    let resp_after_empty = client
+        .post(format!("{}/mcp", harness.sandbox_url))
+        .bearer_auth(&jwt)
+        .json(&json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}))
+        .send()
+        .await?;
+    assert_eq!(resp_after_empty.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    // Non-string entry inside data.keys must also fail closed and keep cached revocations
+    *harness
+        .openbao_state
+        .revocation_raw_override
+        .write()
+        .unwrap() = Some(json!({"data": {"keys": [123]}}));
+    assert!(
+        harness
+            .verifier
+            .sync_revocations_once(&metrics)
+            .await
+            .is_err()
+    );
+
+    let resp_after_bad_elem = client
+        .post(format!("{}/mcp", harness.sandbox_url))
+        .bearer_auth(&jwt)
+        .json(&json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {}}))
+        .send()
+        .await?;
+    assert_eq!(
+        resp_after_bad_elem.status(),
+        reqwest::StatusCode::UNAUTHORIZED
+    );
 
     Ok(())
 }

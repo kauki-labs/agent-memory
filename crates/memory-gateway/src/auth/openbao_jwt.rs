@@ -323,7 +323,7 @@ impl OpenBaoJwtVerifier {
         }
 
         {
-            let last_refresh = self.last_key_refresh.lock().unwrap();
+            let mut last_refresh = self.last_key_refresh.lock().unwrap();
             let now = Instant::now();
             if !force
                 && let Some(prev) = *last_refresh
@@ -331,6 +331,7 @@ impl OpenBaoJwtVerifier {
             {
                 return Ok(());
             }
+            *last_refresh = Some(now);
         }
 
         let token = self.get_client_token().await?;
@@ -407,11 +408,6 @@ impl OpenBaoJwtVerifier {
         {
             let mut guard = self.keys.write().unwrap();
             *guard = parsed_keys;
-        }
-
-        {
-            let mut last_refresh = self.last_key_refresh.lock().unwrap();
-            *last_refresh = Some(Instant::now());
         }
 
         Ok(())
@@ -498,13 +494,41 @@ impl OpenBaoJwtVerifier {
                     }
                 };
 
-                let mut revoked_set = HashSet::new();
-                if let Some(keys_arr) = val["data"]["keys"].as_array() {
-                    for key in keys_arr {
-                        if let Some(s) = key.as_str() {
-                            revoked_set.insert(s.to_owned());
-                        }
-                    }
+                let Some(keys_arr) = val["data"]["keys"].as_array() else {
+                    tracing::warn!("OpenBao revocation sync 200 response missing data.keys array");
+                    let age = self
+                        .revocation_state
+                        .read()
+                        .unwrap()
+                        .last_sync
+                        .map(|i| i.elapsed().as_secs_f64())
+                        .unwrap_or(999.0);
+                    metrics.set_revocation_cache_age_seconds(age);
+                    return Err(GatewayError::BackendUnavailable(
+                        "OpenBao revocation sync response missing data.keys array".to_owned(),
+                    ));
+                };
+
+                let mut revoked_set = HashSet::with_capacity(keys_arr.len());
+                for key in keys_arr {
+                    let Some(s) = key.as_str() else {
+                        tracing::warn!(
+                            "OpenBao revocation sync data.keys contained non-string element"
+                        );
+                        let age = self
+                            .revocation_state
+                            .read()
+                            .unwrap()
+                            .last_sync
+                            .map(|i| i.elapsed().as_secs_f64())
+                            .unwrap_or(999.0);
+                        metrics.set_revocation_cache_age_seconds(age);
+                        return Err(GatewayError::BackendUnavailable(
+                            "OpenBao revocation sync data.keys contained non-string entry"
+                                .to_owned(),
+                        ));
+                    };
+                    revoked_set.insert(s.to_owned());
                 }
 
                 let mut state = self.revocation_state.write().unwrap();
