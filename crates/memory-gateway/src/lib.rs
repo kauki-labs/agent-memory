@@ -31,7 +31,7 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
-use crate::auth::openbao_jwt::OpenBaoJwtVerifier;
+pub use crate::auth::openbao_jwt::OpenBaoJwtVerifier;
 use crate::config::GatewayConfig;
 use crate::embed_client::EmbedClient;
 use crate::errors::GatewayError;

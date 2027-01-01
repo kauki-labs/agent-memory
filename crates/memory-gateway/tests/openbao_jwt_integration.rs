@@ -16,12 +16,14 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use chrono::Utc;
 use ed25519_dalek::{Signer, SigningKey};
 use memory_embed::config::{EmbedBackendKind, EmbedConfig};
 use memory_embed::{EmbedAppState, build_router as build_embed_router};
 use memory_gateway::auth::openbao_jwt::{OpenBaoJwtConfig, OpenBaoJwtVerifier};
 use memory_gateway::config::GatewayConfig;
 use memory_gateway::embed_client::EmbedClient;
+use memory_gateway::metrics::GatewayMetrics;
 use memory_gateway::{GatewayState, build_human_router, build_sandbox_router};
 use memory_store::PgMemoryStore;
 use memory_store::config::StoreConfig;
@@ -137,6 +139,7 @@ impl Drop for EphemeralPostgres {
 struct MockOpenBaoState {
     keys: Arc<RwLock<HashMap<String, String>>>,
     keys_redirect_url: Arc<RwLock<Option<String>>>,
+    keys_delay_ms: Arc<AtomicU64>,
     revocations: Arc<RwLock<Vec<String>>>,
     revocation_status: Arc<AtomicU16>,
     evil_hits: Arc<AtomicU64>,
@@ -157,6 +160,11 @@ async fn mock_openbao_transit_keys(
     State(state): State<MockOpenBaoState>,
     Path(key_name): Path<String>,
 ) -> impl IntoResponse {
+    let delay = state.keys_delay_ms.load(Ordering::SeqCst);
+    if delay > 0 {
+        tokio::time::sleep(Duration::from_millis(delay)).await;
+    }
+
     if let Some(ref target) = *state.keys_redirect_url.read().unwrap() {
         return (
             StatusCode::FOUND,
@@ -231,6 +239,7 @@ impl MockOpenBao {
         let state = MockOpenBaoState {
             keys: Arc::new(RwLock::new(HashMap::new())),
             keys_redirect_url: Arc::new(RwLock::new(None)),
+            keys_delay_ms: Arc::new(AtomicU64::new(0)),
             revocations: Arc::new(RwLock::new(Vec::new())),
             revocation_status: Arc::new(AtomicU16::new(200)),
             evil_hits: Arc::new(AtomicU64::new(0)),
@@ -1151,6 +1160,103 @@ async fn openbao_jwt_should_reject_future_nbf_with_401_when_not_yet_valid() -> a
         .text()
         .await?;
     assert!(metrics_resp.contains("memory_jwt_rejected_total{reason=\"invalid_claims\"} 1"));
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn openbao_jwt_should_serialize_concurrent_key_refreshes_and_both_succeed()
+-> anyhow::Result<()> {
+    let harness = spawn_jwt_test_harness(2, 15).await?;
+    let client = reqwest::Client::new();
+
+    let key_v1 = SigningKey::from_bytes(&[1u8; 32]);
+    let pubkey_v1_b64 = STANDARD.encode(key_v1.verifying_key().as_bytes());
+    harness
+        .openbao_state
+        .keys
+        .write()
+        .unwrap()
+        .insert("1".to_owned(), pubkey_v1_b64);
+    harness.verifier.refresh_keys().await?;
+    harness
+        .verifier
+        .sync_revocations_once(&GatewayMetrics::default())
+        .await?;
+
+    // OpenBao rotates to v2
+    let key_v2 = SigningKey::from_bytes(&[2u8; 32]);
+    let pubkey_v2_b64 = STANDARD.encode(key_v2.verifying_key().as_bytes());
+    harness
+        .openbao_state
+        .keys
+        .write()
+        .unwrap()
+        .insert("2".to_owned(), pubkey_v2_b64);
+
+    // Reset cooldown so the first unknown-kid lookup triggers a fetch
+    harness.verifier.reset_key_refresh_cooldown();
+
+    // Delay OpenBao key endpoint response by 100ms
+    harness
+        .openbao_state
+        .keys_delay_ms
+        .store(100, Ordering::SeqCst);
+
+    let now = Utc::now().timestamp();
+    let jwt_a = create_test_jwt(
+        &key_v2,
+        "v2",
+        "spiffe://kauki.xyz/runner/run-a",
+        "jti-a",
+        "untrusted",
+        "memory-sandbox",
+        json!([{"bank": "scratch", "mode": "ro"}]),
+        now,
+        now + 300,
+    );
+    let jwt_b = create_test_jwt(
+        &key_v2,
+        "v2",
+        "spiffe://kauki.xyz/runner/run-b",
+        "jti-b",
+        "untrusted",
+        "memory-sandbox",
+        json!([{"bank": "scratch", "mode": "ro"}]),
+        now,
+        now + 300,
+    );
+
+    let sandbox_url = harness.sandbox_url.clone();
+    let client_a = client.clone();
+    let client_b = client.clone();
+    let url_a = format!("{sandbox_url}/mcp");
+    let url_b = format!("{sandbox_url}/mcp");
+
+    let req_a = tokio::spawn(async move {
+        client_a
+            .post(&url_a)
+            .bearer_auth(&jwt_a)
+            .json(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}))
+            .send()
+            .await
+    });
+
+    let req_b = tokio::spawn(async move {
+        client_b
+            .post(&url_b)
+            .bearer_auth(&jwt_b)
+            .json(&json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}))
+            .send()
+            .await
+    });
+
+    let (res_a, res_b) = tokio::try_join!(req_a, req_b)?;
+    let resp_a = res_a?;
+    let resp_b = res_b?;
+
+    assert_eq!(resp_a.status(), reqwest::StatusCode::OK);
+    assert_eq!(resp_b.status(), reqwest::StatusCode::OK);
 
     Ok(())
 }

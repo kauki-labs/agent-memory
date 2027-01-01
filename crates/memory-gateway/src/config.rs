@@ -84,14 +84,31 @@ impl GatewayConfig {
         }
         if let Some(ref jwt_cfg) = self.openbao_jwt {
             let addr = &jwt_cfg.openbao_addr;
-            let is_https = addr.starts_with("https://");
-            let is_loopback =
-                addr.starts_with("http://127.0.0.1") || addr.starts_with("http://localhost");
-            if !is_https && !(is_loopback && (self.insecure_loopback || cfg!(test))) {
-                return Err(GatewayError::InvalidInput(
-                    "OPENBAO_ADDR must use https:// (http:// is only permitted for loopback in tests/insecure_loopback mode)"
-                        .to_owned(),
-                ));
+            let parsed = url::Url::parse(addr).map_err(|e| {
+                GatewayError::InvalidInput(format!("invalid OPENBAO_ADDR '{addr}': {e}"))
+            })?;
+            match parsed.scheme() {
+                "https" => {}
+                "http" => {
+                    let is_loopback = match parsed.host() {
+                        Some(url::Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
+                        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+                        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+                        None => false,
+                    };
+                    if !self.insecure_loopback || !is_loopback {
+                        return Err(GatewayError::InvalidInput(
+                            "OPENBAO_ADDR must use https:// (http:// is only permitted for loopback when MEMORY_INSECURE_LOOPBACK=1)"
+                                .to_owned(),
+                        ));
+                    }
+                }
+                _ => {
+                    return Err(GatewayError::InvalidInput(
+                        "OPENBAO_ADDR must use https:// (or http:// on loopback when MEMORY_INSECURE_LOOPBACK=1)"
+                            .to_owned(),
+                    ));
+                }
             }
         }
         Ok(())
@@ -241,4 +258,59 @@ fn read_optional_secret(file_var: &str, env_var: &str) -> Result<Option<String>,
         .ok()
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_config(openbao_addr: &str, insecure_loopback: bool) -> GatewayConfig {
+        GatewayConfig {
+            human_bind_addr: "127.0.0.1:8443".parse().unwrap(),
+            sandbox_bind_addr: "127.0.0.1:8444".parse().unwrap(),
+            database_url: "postgres://dummy".to_owned(),
+            embed_url: "http://localhost:8081".to_owned(),
+            embed_timeout_secs: 5,
+            max_body_bytes: 262_144,
+            spiffe_allowed_sans: Vec::new(),
+            admin_bootstrap_token: None,
+            tls_cert_file: None,
+            tls_key_file: None,
+            spiffe_ca_file: None,
+            insecure_loopback,
+            openbao_jwt: Some(OpenBaoJwtConfig::new(openbao_addr)),
+        }
+    }
+
+    #[test]
+    fn openbao_addr_loopback_validation() {
+        // http with loopback ipv6 accepted when insecure_loopback is true
+        let cfg = sample_config("http://[::1]:8200", true);
+        assert!(cfg.validate().is_ok());
+
+        // http with loopback ipv4 accepted when insecure_loopback is true
+        let cfg = sample_config("http://127.0.0.1:8200", true);
+        assert!(cfg.validate().is_ok());
+
+        // http with localhost domain accepted when insecure_loopback is true
+        let cfg = sample_config("http://localhost:8200", true);
+        assert!(cfg.validate().is_ok());
+
+        // http with spoofed domain rejected even when insecure_loopback is true
+        let cfg = sample_config("http://localhost.example.com:8200", true);
+        assert!(cfg.validate().is_err());
+
+        let cfg = sample_config("http://127.0.0.1.example.com:8200", true);
+        assert!(cfg.validate().is_err());
+
+        // http rejected when insecure_loopback is false, even if loopback
+        let cfg = sample_config("http://127.0.0.1:8200", false);
+        assert!(cfg.validate().is_err());
+
+        // https accepted regardless of host
+        let mut cfg = sample_config("https://openbao.internal:8200", false);
+        cfg.tls_cert_file = Some(PathBuf::from("/cert.pem"));
+        cfg.tls_key_file = Some(PathBuf::from("/key.pem"));
+        assert!(cfg.validate().is_ok());
+    }
 }

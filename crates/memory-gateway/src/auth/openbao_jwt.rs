@@ -157,6 +157,7 @@ pub struct OpenBaoJwtVerifier {
     client: reqwest::Client,
     keys: Arc<RwLock<HashMap<String, VerifyingKey>>>,
     last_key_refresh: Arc<Mutex<Option<Instant>>>,
+    refresh_lock: Arc<tokio::sync::Mutex<()>>,
     revocation_state: Arc<RwLock<RevocationState>>,
     client_token: Arc<RwLock<Option<ClientTokenInfo>>>,
     initial_client_token: Option<Zeroizing<String>>,
@@ -207,6 +208,7 @@ impl OpenBaoJwtVerifier {
             client,
             keys: Arc::new(RwLock::new(HashMap::new())),
             last_key_refresh: Arc::new(Mutex::new(None)),
+            refresh_lock: Arc::new(tokio::sync::Mutex::new(())),
             revocation_state: Arc::new(RwLock::new(RevocationState::default())),
             client_token: Arc::new(RwLock::new(initial_token.as_ref().map(|tok| {
                 ClientTokenInfo {
@@ -298,7 +300,7 @@ impl OpenBaoJwtVerifier {
 
     /// Refresh Transit public keys from OpenBao.
     pub async fn refresh_keys(&self) -> Result<(), GatewayError> {
-        self.refresh_keys_internal(true).await
+        self.refresh_keys_internal(true, None).await
     }
 
     /// Reset key refresh rate-limiting cooldown.
@@ -307,9 +309,21 @@ impl OpenBaoJwtVerifier {
         *guard = None;
     }
 
-    async fn refresh_keys_internal(&self, force: bool) -> Result<(), GatewayError> {
+    async fn refresh_keys_internal(
+        &self,
+        force: bool,
+        requested_kid: Option<&str>,
+    ) -> Result<(), GatewayError> {
+        let _guard = self.refresh_lock.lock().await;
+
+        if let Some(kid) = requested_kid
+            && self.keys.read().unwrap().contains_key(kid)
         {
-            let mut last_refresh = self.last_key_refresh.lock().unwrap();
+            return Ok(());
+        }
+
+        {
+            let last_refresh = self.last_key_refresh.lock().unwrap();
             let now = Instant::now();
             if !force
                 && let Some(prev) = *last_refresh
@@ -317,7 +331,6 @@ impl OpenBaoJwtVerifier {
             {
                 return Ok(());
             }
-            *last_refresh = Some(now);
         }
 
         let token = self.get_client_token().await?;
@@ -391,8 +404,16 @@ impl OpenBaoJwtVerifier {
             }
         }
 
-        let mut guard = self.keys.write().unwrap();
-        *guard = parsed_keys;
+        {
+            let mut guard = self.keys.write().unwrap();
+            *guard = parsed_keys;
+        }
+
+        {
+            let mut last_refresh = self.last_key_refresh.lock().unwrap();
+            *last_refresh = Some(Instant::now());
+        }
+
         Ok(())
     }
 
@@ -560,6 +581,7 @@ impl OpenBaoJwtVerifier {
             client: self.client.clone(),
             keys: self.keys.clone(),
             last_key_refresh: self.last_key_refresh.clone(),
+            refresh_lock: self.refresh_lock.clone(),
             revocation_state: self.revocation_state.clone(),
             client_token: self.client_token.clone(),
             initial_client_token: self.initial_client_token.clone(),
@@ -639,7 +661,7 @@ impl OpenBaoJwtVerifier {
             match key_opt {
                 Some(k) => k,
                 None => {
-                    let _ = self.refresh_keys_internal(false).await;
+                    let _ = self.refresh_keys_internal(false, Some(kid)).await;
                     match self.keys.read().unwrap().get(kid).copied() {
                         Some(k) => k,
                         None => {

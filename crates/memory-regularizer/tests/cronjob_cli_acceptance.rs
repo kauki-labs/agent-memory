@@ -199,6 +199,7 @@ async fn start_test_gateway(
         tls_key_file: None,
         spiffe_ca_file: None,
         insecure_loopback: true,
+        openbao_jwt: None,
     };
     let state = GatewayState::new(store.clone(), EmbedClient::new(embed_url, 5)?, gw_cfg);
     let router = build_human_router(state);

@@ -1,10 +1,12 @@
 //! `memory-gateway` binary entrypoint binding physically separate `:8443` and `:8444` listeners.
 
+use std::sync::Arc;
+
 use anyhow::Context;
 use memory_gateway::config::GatewayConfig;
 use memory_gateway::embed_client::EmbedClient;
 use memory_gateway::tls::{build_server_tls_config, serve_tls_listener};
-use memory_gateway::{GatewayState, build_human_router, build_sandbox_router};
+use memory_gateway::{GatewayState, OpenBaoJwtVerifier, build_human_router, build_sandbox_router};
 use memory_store::PgMemoryStore;
 use memory_store::config::StoreConfig;
 use sqlx::postgres::PgPoolOptions;
@@ -44,7 +46,31 @@ async fn main() -> anyhow::Result<()> {
         .zip(config.tls_key_file.clone());
     let spiffe_ca = config.spiffe_ca_file.clone();
 
-    let state = GatewayState::new(store, embed, config);
+    let openbao_jwt = config.openbao_jwt.clone();
+    let mut state = GatewayState::new(store, embed, config);
+
+    let _poller_handle = if let Some(jwt_cfg) = openbao_jwt {
+        tracing::info!(openbao_addr = %jwt_cfg.openbao_addr, "initializing OpenBao JWT verifier");
+        let verifier = Arc::new(
+            OpenBaoJwtVerifier::new(jwt_cfg, None)
+                .await
+                .context("failed to construct OpenBao JWT verifier")?,
+        );
+        verifier
+            .refresh_keys()
+            .await
+            .context("initial OpenBao transit public keys fetch failed")?;
+        verifier
+            .sync_revocations_once(state.metrics())
+            .await
+            .context("initial OpenBao revocation sync failed")?;
+        let poller = verifier.start_revocation_poller(state.metrics_arc());
+        state = state.with_jwt_verifier(verifier);
+        Some(poller)
+    } else {
+        None
+    };
+
     let human_router = build_human_router(state.clone());
     let sandbox_router = build_sandbox_router(state);
 
