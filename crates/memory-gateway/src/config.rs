@@ -6,9 +6,10 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use crate::auth::openbao_jwt::{
-    DEFAULT_OPENBAO_BROKER_MOUNT, DEFAULT_OPENBAO_K8S_ROLE, DEFAULT_OPENBAO_REVOCATIONS_PREFIX,
-    DEFAULT_OPENBAO_SA_TOKEN_FILE, DEFAULT_OPENBAO_TRANSIT_KEY, DEFAULT_OPENBAO_TRANSIT_MOUNT,
-    DEFAULT_REVOCATION_MAX_STALE_SECS, DEFAULT_REVOCATION_POLL_SECS, OpenBaoJwtConfig,
+    DEFAULT_OPENBAO_BROKER_MOUNT, DEFAULT_OPENBAO_K8S_MOUNT, DEFAULT_OPENBAO_K8S_ROLE,
+    DEFAULT_OPENBAO_REVOCATIONS_PREFIX, DEFAULT_OPENBAO_SA_TOKEN_FILE, DEFAULT_OPENBAO_TRANSIT_KEY,
+    DEFAULT_OPENBAO_TRANSIT_MOUNT, DEFAULT_REVOCATION_MAX_STALE_SECS, DEFAULT_REVOCATION_POLL_SECS,
+    OpenBaoJwtConfig,
 };
 use crate::errors::GatewayError;
 
@@ -83,6 +84,7 @@ impl GatewayConfig {
             ));
         }
         if let Some(ref jwt_cfg) = self.openbao_jwt {
+            validate_openbao_k8s_mount(&jwt_cfg.openbao_k8s_mount)?;
             let addr = &jwt_cfg.openbao_addr;
             let parsed = url::Url::parse(addr).map_err(|e| {
                 GatewayError::InvalidInput(format!("invalid OPENBAO_ADDR '{addr}': {e}"))
@@ -173,17 +175,31 @@ impl GatewayConfig {
         let openbao_jwt = if let Ok(openbao_addr) = std::env::var("OPENBAO_ADDR")
             && !openbao_addr.trim().is_empty()
         {
-            let openbao_ca_file = std::env::var("OPENBAO_CA_FILE")
+            let openbao_ca_file = std::env::var("OPENBAO_CACERT")
                 .ok()
                 .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    std::env::var("OPENBAO_CA_FILE")
+                        .ok()
+                        .filter(|s| !s.trim().is_empty())
+                })
                 .map(PathBuf::from);
-            let openbao_sa_token_file = std::env::var("OPENBAO_SA_TOKEN_FILE")
+            let openbao_sa_token_file = std::env::var("OPENBAO_SA_TOKEN_PATH")
                 .ok()
                 .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    std::env::var("OPENBAO_SA_TOKEN_FILE")
+                        .ok()
+                        .filter(|s| !s.trim().is_empty())
+                })
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from(DEFAULT_OPENBAO_SA_TOKEN_FILE));
             let openbao_k8s_role = std::env::var("OPENBAO_K8S_ROLE")
                 .unwrap_or_else(|_| DEFAULT_OPENBAO_K8S_ROLE.to_owned());
+            let openbao_k8s_mount = match std::env::var("OPENBAO_K8S_MOUNT") {
+                Ok(v) => validate_openbao_k8s_mount(&v)?,
+                Err(_) => DEFAULT_OPENBAO_K8S_MOUNT.to_owned(),
+            };
             let openbao_transit_mount = std::env::var("OPENBAO_TRANSIT_MOUNT")
                 .unwrap_or_else(|_| DEFAULT_OPENBAO_TRANSIT_MOUNT.to_owned());
             let openbao_transit_key = std::env::var("OPENBAO_TRANSIT_KEY")
@@ -208,6 +224,7 @@ impl GatewayConfig {
                 openbao_ca_file,
                 openbao_sa_token_file,
                 openbao_k8s_role,
+                openbao_k8s_mount,
                 openbao_transit_mount,
                 openbao_transit_key,
                 openbao_broker_mount,
@@ -260,9 +277,40 @@ fn read_optional_secret(file_var: &str, env_var: &str) -> Result<Option<String>,
         .filter(|s| !s.is_empty()))
 }
 
+/// Validate OpenBao Kubernetes auth mount path.
+/// Must be non-empty, no '..', no whitespace/control chars, no '?' or '#', trimmed of leading/trailing '/'.
+pub fn validate_openbao_k8s_mount(raw: &str) -> Result<String, GatewayError> {
+    let trimmed = raw.trim().trim_matches('/');
+    if trimmed.is_empty() {
+        return Err(GatewayError::InvalidInput(
+            "OPENBAO_K8S_MOUNT must not be empty".to_owned(),
+        ));
+    }
+    if trimmed.contains("..") {
+        return Err(GatewayError::InvalidInput(
+            "OPENBAO_K8S_MOUNT must not contain '..'".to_owned(),
+        ));
+    }
+    if trimmed.contains('?') || trimmed.contains('#') {
+        return Err(GatewayError::InvalidInput(
+            "OPENBAO_K8S_MOUNT must not contain '?' or '#'".to_owned(),
+        ));
+    }
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(GatewayError::InvalidInput(
+            "OPENBAO_K8S_MOUNT must not contain whitespace or control characters".to_owned(),
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+
     use super::*;
+
+    static ENV_MUTEX: Mutex<()> = Mutex::new(());
 
     fn sample_config(openbao_addr: &str, insecure_loopback: bool) -> GatewayConfig {
         GatewayConfig {
@@ -312,5 +360,143 @@ mod tests {
         cfg.tls_cert_file = Some(PathBuf::from("/cert.pem"));
         cfg.tls_key_file = Some(PathBuf::from("/key.pem"));
         assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn openbao_k8s_mount_validation() {
+        // Valid mounts
+        assert_eq!(
+            validate_openbao_k8s_mount("kubernetes").unwrap(),
+            "kubernetes"
+        );
+        assert_eq!(
+            validate_openbao_k8s_mount("/k8s-cluster/").unwrap(),
+            "k8s-cluster"
+        );
+        assert_eq!(
+            validate_openbao_k8s_mount("auth/k8s_prod").unwrap(),
+            "auth/k8s_prod"
+        );
+
+        // Path traversal rejected
+        assert!(validate_openbao_k8s_mount("..").is_err());
+        assert!(validate_openbao_k8s_mount("../etc").is_err());
+        assert!(validate_openbao_k8s_mount("auth/../escape").is_err());
+        assert!(validate_openbao_k8s_mount("k8s..mount").is_err());
+
+        // Whitespace and control characters rejected
+        assert!(validate_openbao_k8s_mount("k8s mount").is_err());
+        assert!(validate_openbao_k8s_mount("k8s\tmount").is_err());
+
+        // Special URI characters rejected
+        assert!(validate_openbao_k8s_mount("k8s?list=true").is_err());
+        assert!(validate_openbao_k8s_mount("k8s#frag").is_err());
+
+        // Empty / whitespace-only rejected
+        assert!(validate_openbao_k8s_mount("").is_err());
+        assert!(validate_openbao_k8s_mount("   ").is_err());
+        assert!(validate_openbao_k8s_mount("///").is_err());
+    }
+
+    #[test]
+    fn openbao_env_vars_and_fallbacks() {
+        let _guard = ENV_MUTEX.lock().unwrap();
+
+        // Baseline environment
+        unsafe {
+            std::env::set_var("HUMAN_BIND_ADDR", "127.0.0.1:8443");
+            std::env::set_var("SANDBOX_BIND_ADDR", "127.0.0.1:8444");
+            std::env::set_var("DATABASE_URL", "postgres://localhost/test");
+            std::env::set_var("OPENBAO_ADDR", "https://openbao.test:8200");
+            std::env::set_var("MEMORY_INSECURE_LOOPBACK", "1");
+        }
+
+        // 1. OPENBAO_CACERT takes precedence over OPENBAO_CA_FILE
+        unsafe {
+            std::env::set_var("OPENBAO_CACERT", "/path/to/cacert.pem");
+            std::env::set_var("OPENBAO_CA_FILE", "/path/to/fallback.pem");
+        }
+        let cfg = GatewayConfig::from_env().expect("config with CACERT");
+        assert_eq!(
+            cfg.openbao_jwt.as_ref().unwrap().openbao_ca_file,
+            Some(PathBuf::from("/path/to/cacert.pem"))
+        );
+
+        // Fallback to OPENBAO_CA_FILE when OPENBAO_CACERT is unset or empty
+        unsafe {
+            std::env::remove_var("OPENBAO_CACERT");
+        }
+        let cfg = GatewayConfig::from_env().expect("config with fallback CA_FILE");
+        assert_eq!(
+            cfg.openbao_jwt.as_ref().unwrap().openbao_ca_file,
+            Some(PathBuf::from("/path/to/fallback.pem"))
+        );
+
+        unsafe {
+            std::env::remove_var("OPENBAO_CA_FILE");
+        }
+        let cfg = GatewayConfig::from_env().expect("config without CA");
+        assert_eq!(cfg.openbao_jwt.as_ref().unwrap().openbao_ca_file, None);
+
+        // 2. OPENBAO_SA_TOKEN_PATH takes precedence over OPENBAO_SA_TOKEN_FILE
+        unsafe {
+            std::env::set_var("OPENBAO_SA_TOKEN_PATH", "/var/run/custom/token");
+            std::env::set_var("OPENBAO_SA_TOKEN_FILE", "/var/run/fallback/token");
+        }
+        let cfg = GatewayConfig::from_env().expect("config with SA_TOKEN_PATH");
+        assert_eq!(
+            cfg.openbao_jwt.as_ref().unwrap().openbao_sa_token_file,
+            PathBuf::from("/var/run/custom/token")
+        );
+
+        // Fallback to OPENBAO_SA_TOKEN_FILE when OPENBAO_SA_TOKEN_PATH is unset
+        unsafe {
+            std::env::remove_var("OPENBAO_SA_TOKEN_PATH");
+        }
+        let cfg = GatewayConfig::from_env().expect("config with fallback SA_TOKEN_FILE");
+        assert_eq!(
+            cfg.openbao_jwt.as_ref().unwrap().openbao_sa_token_file,
+            PathBuf::from("/var/run/fallback/token")
+        );
+
+        // Default when neither is set
+        unsafe {
+            std::env::remove_var("OPENBAO_SA_TOKEN_FILE");
+        }
+        let cfg = GatewayConfig::from_env().expect("config with default SA token");
+        assert_eq!(
+            cfg.openbao_jwt.as_ref().unwrap().openbao_sa_token_file,
+            PathBuf::from(DEFAULT_OPENBAO_SA_TOKEN_FILE)
+        );
+
+        // 3. OPENBAO_K8S_MOUNT default, custom, and traversal rejection
+        assert_eq!(
+            cfg.openbao_jwt.as_ref().unwrap().openbao_k8s_mount,
+            "kubernetes"
+        );
+
+        unsafe {
+            std::env::set_var("OPENBAO_K8S_MOUNT", "/custom-k8s-mount/");
+        }
+        let cfg = GatewayConfig::from_env().expect("config with custom K8S_MOUNT");
+        assert_eq!(
+            cfg.openbao_jwt.as_ref().unwrap().openbao_k8s_mount,
+            "custom-k8s-mount"
+        );
+
+        unsafe {
+            std::env::set_var("OPENBAO_K8S_MOUNT", "../escape");
+        }
+        assert!(GatewayConfig::from_env().is_err());
+
+        // Cleanup
+        unsafe {
+            std::env::remove_var("HUMAN_BIND_ADDR");
+            std::env::remove_var("SANDBOX_BIND_ADDR");
+            std::env::remove_var("DATABASE_URL");
+            std::env::remove_var("OPENBAO_ADDR");
+            std::env::remove_var("MEMORY_INSECURE_LOOPBACK");
+            std::env::remove_var("OPENBAO_K8S_MOUNT");
+        }
     }
 }

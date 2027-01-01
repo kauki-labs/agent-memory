@@ -1362,3 +1362,316 @@ async fn openbao_jwt_should_preserve_revocations_on_malformed_200_response() -> 
 
     Ok(())
 }
+
+#[tokio::test]
+async fn openbao_jwt_should_reject_strict_signature_with_401_when_non_canonical_or_small_order()
+-> anyhow::Result<()> {
+    let harness = spawn_jwt_test_harness(2, 15).await?;
+    let client = reqwest::Client::new();
+
+    let signing_key = SigningKey::from_bytes(&[1u8; 32]);
+    let pubkey_b64 = STANDARD.encode(signing_key.verifying_key().as_bytes());
+    harness
+        .openbao_state
+        .keys
+        .write()
+        .unwrap()
+        .insert("1".to_owned(), pubkey_b64);
+    harness.verifier.refresh_keys().await?;
+    harness
+        .verifier
+        .sync_revocations_once(&memory_gateway::metrics::GatewayMetrics::default())
+        .await?;
+
+    let now = chrono::Utc::now().timestamp();
+    let header = json!({"alg": "EdDSA", "typ": "JWT", "kid": "v1"});
+    let payload = json!({
+        "iss": "openbao:memory-token",
+        "aud": "memory-sandbox",
+        "sub": "spiffe://kauki.xyz/runner/test",
+        "jti": "jti-malleable-1",
+        "trust_stamp": "untrusted",
+        "mounts": [{"bank": "scratch", "mode": "ro"}],
+        "iat": now,
+        "exp": now + 300
+    });
+    let b64_header = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&header)?);
+    let b64_payload = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&payload)?);
+    let signing_input = format!("{b64_header}.{b64_payload}");
+
+    // Construct non-canonical / small-order signature:
+    // R = identity point (byte 0 = 1, bytes 1..31 = 0), S >= L (bytes 32..64 = 0xff)
+    let mut non_canonical_sig = [0u8; 64];
+    non_canonical_sig[0] = 1; // compressed Edwards identity point (0, 1)
+    non_canonical_sig[32..].fill(0xff); // S >= L (non-canonical scalar)
+
+    let b64_sig = URL_SAFE_NO_PAD.encode(non_canonical_sig);
+    let malleable_jwt = format!("{signing_input}.{b64_sig}");
+
+    let resp = client
+        .post(format!("{}/mcp", harness.sandbox_url))
+        .bearer_auth(&malleable_jwt)
+        .json(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}))
+        .send()
+        .await?;
+    assert_eq!(resp.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    let metrics_resp = client
+        .get(format!("{}/metrics", harness.human_url))
+        .bearer_auth(&harness.admin_token)
+        .send()
+        .await?
+        .text()
+        .await?;
+    assert!(metrics_resp.contains("memory_jwt_rejected_total{reason=\"invalid_signature\"}"));
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn openbao_jwt_should_reject_crit_header_with_401() -> anyhow::Result<()> {
+    let harness = spawn_jwt_test_harness(2, 15).await?;
+    let client = reqwest::Client::new();
+
+    let signing_key = SigningKey::from_bytes(&[1u8; 32]);
+    let pubkey_b64 = STANDARD.encode(signing_key.verifying_key().as_bytes());
+    harness
+        .openbao_state
+        .keys
+        .write()
+        .unwrap()
+        .insert("1".to_owned(), pubkey_b64);
+    harness.verifier.refresh_keys().await?;
+    harness
+        .verifier
+        .sync_revocations_once(&memory_gateway::metrics::GatewayMetrics::default())
+        .await?;
+
+    let now = chrono::Utc::now().timestamp();
+    let header = json!({
+        "alg": "EdDSA",
+        "typ": "JWT",
+        "kid": "v1",
+        "crit": ["exp"]
+    });
+    let payload = json!({
+        "iss": "openbao:memory-token",
+        "aud": "memory-sandbox",
+        "sub": "spiffe://kauki.xyz/runner/test",
+        "jti": "jti-crit-1",
+        "trust_stamp": "untrusted",
+        "mounts": [{"bank": "scratch", "mode": "ro"}],
+        "iat": now,
+        "exp": now + 300
+    });
+    let b64_header = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&header)?);
+    let b64_payload = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&payload)?);
+    let signing_input = format!("{b64_header}.{b64_payload}");
+    let sig = signing_key.sign(signing_input.as_bytes());
+    let b64_sig = URL_SAFE_NO_PAD.encode(sig.to_bytes());
+    let crit_jwt = format!("{signing_input}.{b64_sig}");
+
+    let resp = client
+        .post(format!("{}/mcp", harness.sandbox_url))
+        .bearer_auth(&crit_jwt)
+        .json(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}))
+        .send()
+        .await?;
+    assert_eq!(resp.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    let metrics_resp = client
+        .get(format!("{}/metrics", harness.human_url))
+        .bearer_auth(&harness.admin_token)
+        .send()
+        .await?
+        .text()
+        .await?;
+    assert!(metrics_resp.contains("memory_jwt_rejected_total{reason=\"invalid_format\"}"));
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn openbao_jwt_should_reject_duplicate_banks_with_401() -> anyhow::Result<()> {
+    let harness = spawn_jwt_test_harness(2, 15).await?;
+    let client = reqwest::Client::new();
+
+    let signing_key = SigningKey::from_bytes(&[1u8; 32]);
+    let pubkey_b64 = STANDARD.encode(signing_key.verifying_key().as_bytes());
+    harness
+        .openbao_state
+        .keys
+        .write()
+        .unwrap()
+        .insert("1".to_owned(), pubkey_b64);
+    harness.verifier.refresh_keys().await?;
+    harness
+        .verifier
+        .sync_revocations_once(&memory_gateway::metrics::GatewayMetrics::default())
+        .await?;
+
+    let now = chrono::Utc::now().timestamp();
+    let jwt_dup = create_test_jwt(
+        &signing_key,
+        "v1",
+        "spiffe://kauki.xyz/runner/test",
+        "jti-dup-banks",
+        "untrusted",
+        "memory-sandbox",
+        json!([
+            {"bank": "scratch", "mode": "ro"},
+            {"bank": "scratch", "mode": "rw"}
+        ]),
+        now,
+        now + 300,
+    );
+
+    let resp = client
+        .post(format!("{}/mcp", harness.sandbox_url))
+        .bearer_auth(&jwt_dup)
+        .json(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}))
+        .send()
+        .await?;
+    assert_eq!(resp.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    let metrics_resp = client
+        .get(format!("{}/metrics", harness.human_url))
+        .bearer_auth(&harness.admin_token)
+        .send()
+        .await?
+        .text()
+        .await?;
+    assert!(metrics_resp.contains("memory_jwt_rejected_total{reason=\"invalid_claims\"}"));
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn openbao_jwt_should_reject_malformed_jti_claims_with_401() -> anyhow::Result<()> {
+    let harness = spawn_jwt_test_harness(2, 15).await?;
+    let client = reqwest::Client::new();
+
+    let signing_key = SigningKey::from_bytes(&[1u8; 32]);
+    let pubkey_b64 = STANDARD.encode(signing_key.verifying_key().as_bytes());
+    harness
+        .openbao_state
+        .keys
+        .write()
+        .unwrap()
+        .insert("1".to_owned(), pubkey_b64);
+    harness.verifier.refresh_keys().await?;
+    harness
+        .verifier
+        .sync_revocations_once(&memory_gateway::metrics::GatewayMetrics::default())
+        .await?;
+
+    let now = chrono::Utc::now().timestamp();
+
+    for bad_jti in &[
+        "",
+        " jti-space",
+        "jti-space ",
+        "jti/slash",
+        "jti with internal space",
+    ] {
+        let jwt = create_test_jwt(
+            &signing_key,
+            "v1",
+            "spiffe://kauki.xyz/runner/test",
+            bad_jti,
+            "untrusted",
+            "memory-sandbox",
+            json!([{"bank": "scratch", "mode": "ro"}]),
+            now,
+            now + 300,
+        );
+
+        let resp = client
+            .post(format!("{}/mcp", harness.sandbox_url))
+            .bearer_auth(&jwt)
+            .json(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}))
+            .send()
+            .await?;
+        assert_eq!(
+            resp.status(),
+            reqwest::StatusCode::UNAUTHORIZED,
+            "expected 401 for jti '{bad_jti}'"
+        );
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn openbao_jwt_should_normalize_revocation_keys_with_trailing_slashes() -> anyhow::Result<()>
+{
+    let harness = spawn_jwt_test_harness(2, 15).await?;
+    let client = reqwest::Client::new();
+
+    let signing_key = SigningKey::from_bytes(&[1u8; 32]);
+    let pubkey_b64 = STANDARD.encode(signing_key.verifying_key().as_bytes());
+    harness
+        .openbao_state
+        .keys
+        .write()
+        .unwrap()
+        .insert("1".to_owned(), pubkey_b64);
+    harness.verifier.refresh_keys().await?;
+
+    // Insert revocation with trailing slash (OpenBao KV metadata directory style) and whitespace
+    harness
+        .openbao_state
+        .revocations
+        .write()
+        .unwrap()
+        .extend(vec![
+            "revoked-folder/".to_owned(),
+            "  revoked-padded  ".to_owned(),
+        ]);
+
+    let metrics = memory_gateway::metrics::GatewayMetrics::default();
+    harness.verifier.sync_revocations_once(&metrics).await?;
+
+    let now = chrono::Utc::now().timestamp();
+    let jwt = create_test_jwt(
+        &signing_key,
+        "v1",
+        "spiffe://kauki.xyz/runner/test",
+        "revoked-folder",
+        "untrusted",
+        "memory-sandbox",
+        json!([{"bank": "scratch", "mode": "ro"}]),
+        now,
+        now + 300,
+    );
+
+    let resp = client
+        .post(format!("{}/mcp", harness.sandbox_url))
+        .bearer_auth(&jwt)
+        .json(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}))
+        .send()
+        .await?;
+    assert_eq!(resp.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    let jwt_padded = create_test_jwt(
+        &signing_key,
+        "v1",
+        "spiffe://kauki.xyz/runner/test",
+        "revoked-padded",
+        "untrusted",
+        "memory-sandbox",
+        json!([{"bank": "scratch", "mode": "ro"}]),
+        now,
+        now + 300,
+    );
+
+    let resp_padded = client
+        .post(format!("{}/mcp", harness.sandbox_url))
+        .bearer_auth(&jwt_padded)
+        .json(&json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}))
+        .send()
+        .await?;
+    assert_eq!(resp_padded.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    Ok(())
+}

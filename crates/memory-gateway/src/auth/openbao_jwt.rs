@@ -5,10 +5,9 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
-use axum::http::Method;
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
-use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, VerifyingKey};
 use memory_proto::{BankMount, CallerIdentity, MountMode, TrustTier};
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
@@ -22,6 +21,9 @@ pub const DEFAULT_OPENBAO_SA_TOKEN_FILE: &str = "/var/run/secrets/openbao/token"
 
 /// Default OpenBao Kubernetes authentication role.
 pub const DEFAULT_OPENBAO_K8S_ROLE: &str = "memory-gateway";
+
+/// Default OpenBao Kubernetes authentication engine mount path.
+pub const DEFAULT_OPENBAO_K8S_MOUNT: &str = "kubernetes";
 
 /// Default OpenBao Transit secrets engine mount.
 pub const DEFAULT_OPENBAO_TRANSIT_MOUNT: &str = "transit";
@@ -52,6 +54,8 @@ pub struct OpenBaoJwtConfig {
     pub openbao_sa_token_file: PathBuf,
     /// Kubernetes authentication role name.
     pub openbao_k8s_role: String,
+    /// Kubernetes authentication engine mount path (default "kubernetes").
+    pub openbao_k8s_mount: String,
     /// Transit secrets engine mount name.
     pub openbao_transit_mount: String,
     /// Transit key name for memory token signing.
@@ -75,6 +79,7 @@ impl OpenBaoJwtConfig {
             openbao_ca_file: None,
             openbao_sa_token_file: PathBuf::from(DEFAULT_OPENBAO_SA_TOKEN_FILE),
             openbao_k8s_role: DEFAULT_OPENBAO_K8S_ROLE.to_owned(),
+            openbao_k8s_mount: DEFAULT_OPENBAO_K8S_MOUNT.to_owned(),
             openbao_transit_mount: DEFAULT_OPENBAO_TRANSIT_MOUNT.to_owned(),
             openbao_transit_key: DEFAULT_OPENBAO_TRANSIT_KEY.to_owned(),
             openbao_broker_mount: DEFAULT_OPENBAO_BROKER_MOUNT.to_owned(),
@@ -128,6 +133,8 @@ struct JwtHeader {
     typ: Option<String>,
     #[serde(default)]
     kid: Option<String>,
+    #[serde(default)]
+    crit: Option<serde_json::Value>,
 }
 
 #[derive(Clone)]
@@ -158,6 +165,7 @@ pub struct OpenBaoJwtVerifier {
     keys: Arc<RwLock<HashMap<String, VerifyingKey>>>,
     last_key_refresh: Arc<Mutex<Option<Instant>>>,
     refresh_lock: Arc<tokio::sync::Mutex<()>>,
+    login_lock: Arc<tokio::sync::Mutex<()>>,
     revocation_state: Arc<RwLock<RevocationState>>,
     client_token: Arc<RwLock<Option<ClientTokenInfo>>>,
     initial_client_token: Option<Zeroizing<String>>,
@@ -209,6 +217,7 @@ impl OpenBaoJwtVerifier {
             keys: Arc::new(RwLock::new(HashMap::new())),
             last_key_refresh: Arc::new(Mutex::new(None)),
             refresh_lock: Arc::new(tokio::sync::Mutex::new(())),
+            login_lock: Arc::new(tokio::sync::Mutex::new(())),
             revocation_state: Arc::new(RwLock::new(RevocationState::default())),
             client_token: Arc::new(RwLock::new(initial_token.as_ref().map(|tok| {
                 ClientTokenInfo {
@@ -244,6 +253,18 @@ impl OpenBaoJwtVerifier {
             }
         }
 
+        let _guard = self.login_lock.lock().await;
+
+        // Re-check after acquiring login lock to eliminate thundering-herd logins
+        {
+            let guard = self.client_token.read().unwrap();
+            if let Some(ref info) = *guard
+                && Instant::now() + Duration::from_secs(30) < info.expires_at
+            {
+                return Ok(info.token.clone());
+            }
+        }
+
         let sa_token =
             std::fs::read_to_string(&self.config.openbao_sa_token_file).map_err(|e| {
                 GatewayError::BackendUnavailable(format!(
@@ -253,7 +274,10 @@ impl OpenBaoJwtVerifier {
             })?;
         let sa_token = Zeroizing::new(sa_token);
 
-        let login_url = format!("{}/v1/auth/kubernetes/login", self.config.openbao_addr);
+        let login_url = format!(
+            "{}/v1/auth/{}/login",
+            self.config.openbao_addr, self.config.openbao_k8s_mount
+        );
         let resp = self
             .client
             .post(&login_url)
@@ -434,18 +458,15 @@ impl OpenBaoJwtVerifier {
         };
 
         let revocations_url = format!(
-            "{}/v1/{}/metadata/{}",
+            "{}/v1/{}/metadata/{}?list=true",
             self.config.openbao_addr,
             self.config.openbao_broker_mount,
-            self.config.openbao_revocations_prefix
+            self.config.openbao_revocations_prefix.trim_matches('/')
         );
 
         let req = self
             .client
-            .request(
-                Method::from_bytes(b"LIST").unwrap_or(Method::GET),
-                &revocations_url,
-            )
+            .get(&revocations_url)
             .header("X-Vault-Token", token.as_str());
 
         let resp = match req.send().await {
@@ -528,7 +549,10 @@ impl OpenBaoJwtVerifier {
                                 .to_owned(),
                         ));
                     };
-                    revoked_set.insert(s.to_owned());
+                    let normalized = s.trim().trim_end_matches('/');
+                    if !normalized.is_empty() {
+                        revoked_set.insert(normalized.to_owned());
+                    }
                 }
 
                 let mut state = self.revocation_state.write().unwrap();
@@ -606,6 +630,7 @@ impl OpenBaoJwtVerifier {
             keys: self.keys.clone(),
             last_key_refresh: self.last_key_refresh.clone(),
             refresh_lock: self.refresh_lock.clone(),
+            login_lock: self.login_lock.clone(),
             revocation_state: self.revocation_state.clone(),
             client_token: self.client_token.clone(),
             initial_client_token: self.initial_client_token.clone(),
@@ -647,6 +672,13 @@ impl OpenBaoJwtVerifier {
                 ));
             }
         };
+
+        if header.crit.is_some() {
+            metrics.record_jwt_rejected("invalid_format");
+            return Err(GatewayError::Unauthenticated(
+                "crit header parameter is unsupported".to_owned(),
+            ));
+        }
 
         if header.alg != "EdDSA" {
             metrics.record_jwt_rejected("invalid_alg");
@@ -721,7 +753,7 @@ impl OpenBaoJwtVerifier {
         let signing_input = format!("{}.{}", parts[0], parts[1]);
 
         if verifying_key
-            .verify(signing_input.as_bytes(), &sig)
+            .verify_strict(signing_input.as_bytes(), &sig)
             .is_err()
         {
             metrics.record_jwt_rejected("invalid_signature");
@@ -786,9 +818,16 @@ impl OpenBaoJwtVerifier {
             )));
         }
 
-        if claims.jti.is_empty() {
+        if claims.jti.is_empty()
+            || claims.jti.trim() != claims.jti
+            || claims.jti.contains('/')
+            || claims.jti.chars().any(char::is_whitespace)
+        {
             metrics.record_jwt_rejected("invalid_claims");
-            return Err(GatewayError::Unauthenticated("empty jti claim".to_owned()));
+            return Err(GatewayError::Unauthenticated(format!(
+                "invalid jti claim '{}'",
+                claims.jti
+            )));
         }
 
         if claims.mounts.is_empty() {
@@ -798,12 +837,20 @@ impl OpenBaoJwtVerifier {
             ));
         }
 
+        let mut seen_banks = HashSet::with_capacity(claims.mounts.len());
         let mut parsed_mounts = Vec::with_capacity(claims.mounts.len());
         for m in claims.mounts {
             if !is_valid_bank_name(&m.bank) {
                 metrics.record_jwt_rejected("invalid_claims");
                 return Err(GatewayError::Unauthenticated(format!(
                     "invalid mount bank '{}'",
+                    m.bank
+                )));
+            }
+            if !seen_banks.insert(m.bank.clone()) {
+                metrics.record_jwt_rejected("invalid_claims");
+                return Err(GatewayError::Unauthenticated(format!(
+                    "duplicate mount bank '{}'",
                     m.bank
                 )));
             }
@@ -944,6 +991,9 @@ fn is_valid_bank_name(bank: &str) -> bool {
     if bank.is_empty() || bank.len() > 128 {
         return false;
     }
+    if bank.contains("..") || bank.contains("//") {
+        return false;
+    }
     let bytes = bank.as_bytes();
     if !bytes[0].is_ascii_alphanumeric() {
         return false;
@@ -976,7 +1026,7 @@ mod tests {
         assert!(is_valid_bank_name("a"));
         assert!(is_valid_bank_name("bank1/sub2/leaf3"));
 
-        // Invalid bank names
+        // Invalid bank names: leading /, trailing /, //, and ..
         assert!(!is_valid_bank_name(""));
         assert!(!is_valid_bank_name("../../etc"));
         assert!(!is_valid_bank_name("org/ bad"));
@@ -984,6 +1034,7 @@ mod tests {
         assert!(!is_valid_bank_name("trailing/"));
         assert!(!is_valid_bank_name("empty//segment"));
         assert!(!is_valid_bank_name("path/../traversal"));
+        assert!(!is_valid_bank_name("bank..name"));
         assert!(!is_valid_bank_name("."));
         assert!(!is_valid_bank_name(".."));
         assert!(!is_valid_bank_name("a/./b"));
