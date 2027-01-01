@@ -1,5 +1,6 @@
 //! Dual-listener Memory Seam v2 gateway (`:8443` human/admin + `:8444` sandbox `/mcp`-only).
 
+pub mod auth;
 pub mod config;
 pub mod embed_client;
 pub mod errors;
@@ -30,6 +31,7 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
+pub use crate::auth::openbao_jwt::OpenBaoJwtVerifier;
 use crate::config::GatewayConfig;
 use crate::embed_client::EmbedClient;
 use crate::errors::GatewayError;
@@ -44,6 +46,7 @@ pub struct GatewayState {
     config: Arc<GatewayConfig>,
     metrics: Arc<GatewayMetrics>,
     admin_token_hash: Option<[u8; 32]>,
+    jwt_verifier: Option<Arc<OpenBaoJwtVerifier>>,
 }
 
 /// Request payload for `POST :8443/v2/banks` (admin-only bank creation).
@@ -154,7 +157,21 @@ impl GatewayState {
             config: Arc::new(config),
             metrics: Arc::new(GatewayMetrics::default()),
             admin_token_hash,
+            jwt_verifier: None,
         }
+    }
+
+    /// Attach an OpenBao JWT verifier to this gateway state.
+    #[must_use]
+    pub fn with_jwt_verifier(mut self, verifier: Arc<OpenBaoJwtVerifier>) -> Self {
+        self.jwt_verifier = Some(verifier);
+        self
+    }
+
+    /// Access the OpenBao JWT verifier, if configured.
+    #[must_use]
+    pub fn jwt_verifier(&self) -> Option<&Arc<OpenBaoJwtVerifier>> {
+        self.jwt_verifier.as_ref()
     }
 
     /// Borrow the underlying storage engine.
@@ -169,7 +186,13 @@ impl GatewayState {
         &self.metrics
     }
 
-    /// Verify `Authorization: Bearer <tok>` against `tokens` table in PostgreSQL.
+    /// Share an `Arc` handle to the Prometheus metrics collector.
+    #[must_use]
+    pub fn metrics_arc(&self) -> Arc<GatewayMetrics> {
+        self.metrics.clone()
+    }
+
+    /// Verify `Authorization: Bearer <tok>` against OpenBao JWT verifier or `tokens` table in PostgreSQL.
     pub async fn authenticate_bearer(
         &self,
         headers: &HeaderMap,
@@ -180,11 +203,31 @@ impl GatewayState {
                 "missing or malformed Authorization: Bearer token".to_owned(),
             ));
         };
-        match self.store.verify_token(token).await {
-            Ok(caller) => Ok(caller),
-            Err(err) => {
+        let dot_count = token.bytes().filter(|&b| b == b'.').count();
+        if dot_count == 2 {
+            // Exactly 3 dot-separated segments -> JWT path
+            if let Some(verifier) = &self.jwt_verifier {
+                match verifier.verify_token(token, &self.metrics).await {
+                    Ok(caller) => Ok(caller),
+                    Err(err) => {
+                        self.metrics.record_refusal("auth");
+                        Err(err)
+                    }
+                }
+            } else {
+                self.metrics.record_jwt_rejected("not_configured");
                 self.metrics.record_refusal("auth");
-                Err(GatewayError::from(err))
+                Err(GatewayError::Unauthenticated(
+                    "OpenBao JWT verifier is not configured".to_owned(),
+                ))
+            }
+        } else {
+            match self.store.verify_token(token).await {
+                Ok(caller) => Ok(caller),
+                Err(err) => {
+                    self.metrics.record_refusal("auth");
+                    Err(GatewayError::from(err))
+                }
             }
         }
     }

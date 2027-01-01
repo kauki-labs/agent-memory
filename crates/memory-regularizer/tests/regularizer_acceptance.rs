@@ -804,6 +804,7 @@ async fn gateway_sink_should_refuse_write_when_token_trust_exceeds_effective_cei
         tls_key_file: None,
         spiffe_ca_file: None,
         insecure_loopback: true,
+        openbao_jwt: None,
     };
     let state = GatewayState::new(
         store.clone(),
@@ -1468,6 +1469,7 @@ async fn regularizer_should_error_on_readonly_curated_mount_and_redact_secret_ru
         tls_key_file: None,
         spiffe_ca_file: None,
         insecure_loopback: true,
+        openbao_jwt: None,
     };
     let state = GatewayState::new(
         store.clone(),

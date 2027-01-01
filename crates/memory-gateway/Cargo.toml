@@ -9,7 +9,9 @@ publish.workspace = true
 [dependencies]
 anyhow.workspace = true
 axum.workspace = true
+base64 = "0.22"
 chrono.workspace = true
+ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
 hyper.workspace = true
 hyper-util.workspace = true
 memory-proto = { path = "../memory-proto" }
@@ -25,11 +27,14 @@ subtle.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-rustls.workspace = true
+tokio-util = "0.7"
 tower.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+url = "2"
 uuid.workspace = true
 x509-parser.workspace = true
+zeroize = "1.9"
 
 [dev-dependencies]
 http-body-util.workspace = true

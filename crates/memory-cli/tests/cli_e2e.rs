@@ -207,6 +207,7 @@ async fn org_memory_cli_should_satisfy_v1_subprocess_contract_and_fail_closed() 
         tls_key_file: None,
         spiffe_ca_file: None,
         insecure_loopback: true,
+        openbao_jwt: None,
     };
     let state = GatewayState::new(store, EmbedClient::new(&gw_cfg.embed_url, 10)?, gw_cfg);
     let (_tx_g, rx_g) = oneshot::channel::<()>();
