@@ -166,6 +166,7 @@ struct RevocationState {
 pub struct HostOverrideResolver {
     target_host: String,
     resolve_host: String,
+    require_loopback: bool,
 }
 
 impl HostOverrideResolver {
@@ -175,7 +176,15 @@ impl HostOverrideResolver {
         Self {
             target_host: target_host.into(),
             resolve_host: resolve_host.into(),
+            require_loopback: false,
         }
+    }
+
+    /// Enforce that all resolved addresses are loopback (used for plaintext `http://` targets).
+    #[must_use]
+    pub const fn with_require_loopback(mut self, require_loopback: bool) -> Self {
+        self.require_loopback = require_loopback;
+        self
     }
 }
 
@@ -186,12 +195,22 @@ impl reqwest::dns::Resolve for HostOverrideResolver {
         } else {
             name.as_str().to_owned()
         };
+        let require_loopback = self.require_loopback;
 
         Box::pin(async move {
-            let addrs = tokio::net::lookup_host((host, 0))
+            let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host, 0))
                 .await
-                .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
-            let boxed: reqwest::dns::Addrs = Box::new(addrs);
+                .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?
+                .collect();
+            if require_loopback && (addrs.is_empty() || !addrs.iter().all(|a| a.ip().is_loopback()))
+            {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "http:// OPENBAO_RESOLVE_HOST must resolve exclusively to loopback addresses",
+                ))
+                    as Box<dyn std::error::Error + Send + Sync>);
+            }
+            let boxed: reqwest::dns::Addrs = Box::new(addrs.into_iter());
             Ok(boxed)
         })
     }
@@ -261,10 +280,10 @@ impl OpenBaoJwtVerifier {
                     ))
                 })?
                 .to_owned();
-            client_builder = client_builder.dns_resolver(Arc::new(HostOverrideResolver::new(
-                target_host,
-                resolve_host.clone(),
-            )));
+            client_builder = client_builder.dns_resolver(Arc::new(
+                HostOverrideResolver::new(target_host, resolve_host.clone())
+                    .with_require_loopback(parsed_addr.scheme() == "http"),
+            ));
         }
 
         let client = client_builder.build().map_err(|e| {

@@ -101,9 +101,18 @@ impl GatewayConfig {
                         Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
                         None => false,
                     };
-                    if !self.insecure_loopback || !is_loopback {
+                    let resolve_host_is_loopback = match jwt_cfg.openbao_resolve_host.as_deref() {
+                        None => true,
+                        Some(rh) => {
+                            rh.eq_ignore_ascii_case("localhost")
+                                || rh
+                                    .parse::<std::net::IpAddr>()
+                                    .is_ok_and(|ip| ip.is_loopback())
+                        }
+                    };
+                    if !self.insecure_loopback || !is_loopback || !resolve_host_is_loopback {
                         return Err(GatewayError::InvalidInput(
-                            "OPENBAO_ADDR must use https:// (http:// is only permitted for loopback when MEMORY_INSECURE_LOOPBACK=1)"
+                            "OPENBAO_ADDR must use https:// (http:// is only permitted for loopback targets and loopback OPENBAO_RESOLVE_HOST when MEMORY_INSECURE_LOOPBACK=1)"
                                 .to_owned(),
                         ));
                     }
@@ -592,5 +601,66 @@ mod tests {
         assert!(validate_openbao_resolve_host("openbao?list=true").is_err());
         assert!(validate_openbao_resolve_host("openbao#frag").is_err());
         assert!(validate_openbao_resolve_host("user@openbao").is_err());
+    }
+
+    #[test]
+    fn openbao_http_resolve_host_must_be_loopback() {
+        let base_cfg = |addr: &str, resolve_host: Option<&str>| GatewayConfig {
+            human_bind_addr: "127.0.0.1:0".parse().unwrap(),
+            sandbox_bind_addr: "127.0.0.1:0".parse().unwrap(),
+            database_url: "postgres://localhost/test".to_owned(),
+            embed_url: "http://127.0.0.1:8081".to_owned(),
+            embed_timeout_secs: 5,
+            max_body_bytes: 1024 * 1024,
+            spiffe_allowed_sans: vec![],
+            admin_bootstrap_token: None,
+            tls_cert_file: None,
+            tls_key_file: None,
+            spiffe_ca_file: None,
+            insecure_loopback: true,
+            openbao_jwt: Some(OpenBaoJwtConfig {
+                openbao_addr: addr.to_owned(),
+                openbao_resolve_host: resolve_host.map(str::to_owned),
+                openbao_ca_file: None,
+                openbao_sa_token_file: PathBuf::from("/var/run/secrets/openbao/token"),
+                openbao_k8s_mount: "kubernetes".to_owned(),
+                openbao_k8s_role: "memory-gateway".to_owned(),
+                openbao_transit_mount: "transit".to_owned(),
+                openbao_transit_key: "memory-token".to_owned(),
+                openbao_broker_mount: "broker".to_owned(),
+                openbao_revocations_prefix: "revocations/memory".to_owned(),
+                revocation_poll_secs: 2,
+                revocation_max_stale_secs: 15,
+            }),
+        };
+
+        // http:// with non-loopback OPENBAO_RESOLVE_HOST must fail closed
+        assert!(
+            base_cfg("http://127.0.0.1:8200", Some("10.0.0.1"))
+                .validate()
+                .is_err()
+        );
+        assert!(
+            base_cfg("http://localhost:8200", Some("openbao.openbao.svc"))
+                .validate()
+                .is_err()
+        );
+
+        // http:// with loopback OPENBAO_RESOLVE_HOST is permitted
+        assert!(
+            base_cfg("http://localhost:8200", Some("127.0.0.1"))
+                .validate()
+                .is_ok()
+        );
+
+        // https:// with cluster service OPENBAO_RESOLVE_HOST is permitted
+        assert!(
+            base_cfg(
+                "https://openbao.apps.int.kauki.xyz:8200",
+                Some("openbao.openbao.svc")
+            )
+            .validate()
+            .is_ok()
+        );
     }
 }
