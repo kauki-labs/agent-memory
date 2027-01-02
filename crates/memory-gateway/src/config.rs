@@ -85,6 +85,9 @@ impl GatewayConfig {
         }
         if let Some(ref jwt_cfg) = self.openbao_jwt {
             validate_openbao_k8s_mount(&jwt_cfg.openbao_k8s_mount)?;
+            if let Some(ref resolve_host) = jwt_cfg.openbao_resolve_host {
+                validate_openbao_resolve_host(resolve_host)?;
+            }
             let addr = &jwt_cfg.openbao_addr;
             let parsed = url::Url::parse(addr).map_err(|e| {
                 GatewayError::InvalidInput(format!("invalid OPENBAO_ADDR '{addr}': {e}"))
@@ -98,9 +101,18 @@ impl GatewayConfig {
                         Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
                         None => false,
                     };
-                    if !self.insecure_loopback || !is_loopback {
+                    let resolve_host_is_loopback = match jwt_cfg.openbao_resolve_host.as_deref() {
+                        None => true,
+                        Some(rh) => {
+                            rh.eq_ignore_ascii_case("localhost")
+                                || rh
+                                    .parse::<std::net::IpAddr>()
+                                    .is_ok_and(|ip| ip.is_loopback())
+                        }
+                    };
+                    if !self.insecure_loopback || !is_loopback || !resolve_host_is_loopback {
                         return Err(GatewayError::InvalidInput(
-                            "OPENBAO_ADDR must use https:// (http:// is only permitted for loopback when MEMORY_INSECURE_LOOPBACK=1)"
+                            "OPENBAO_ADDR must use https:// (http:// is only permitted for loopback targets and loopback OPENBAO_RESOLVE_HOST when MEMORY_INSECURE_LOOPBACK=1)"
                                 .to_owned(),
                         ));
                     }
@@ -175,6 +187,10 @@ impl GatewayConfig {
         let openbao_jwt = if let Ok(openbao_addr) = std::env::var("OPENBAO_ADDR")
             && !openbao_addr.trim().is_empty()
         {
+            let openbao_resolve_host = std::env::var("OPENBAO_RESOLVE_HOST")
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty());
             let openbao_ca_file = std::env::var("OPENBAO_CACERT")
                 .ok()
                 .filter(|s| !s.trim().is_empty())
@@ -221,6 +237,7 @@ impl GatewayConfig {
 
             Some(OpenBaoJwtConfig {
                 openbao_addr: openbao_addr.trim().to_owned(),
+                openbao_resolve_host,
                 openbao_ca_file,
                 openbao_sa_token_file,
                 openbao_k8s_role,
@@ -302,6 +319,35 @@ pub fn validate_openbao_k8s_mount(raw: &str) -> Result<String, GatewayError> {
         ));
     }
     Ok(trimmed.to_owned())
+}
+
+/// Validate OpenBao host override for DNS resolution.
+/// Must be non-empty, no '..', no whitespace or control chars, no '/', '?', '#', ':', '@'.
+pub fn validate_openbao_resolve_host(raw: &str) -> Result<String, GatewayError> {
+    if raw.is_empty() {
+        return Err(GatewayError::InvalidInput(
+            "OPENBAO_RESOLVE_HOST must not be empty".to_owned(),
+        ));
+    }
+    if raw.contains("..") {
+        return Err(GatewayError::InvalidInput(
+            "OPENBAO_RESOLVE_HOST must not contain '..'".to_owned(),
+        ));
+    }
+    if raw
+        .chars()
+        .any(|c| matches!(c, '/' | '?' | '#' | ':' | '@'))
+    {
+        return Err(GatewayError::InvalidInput(
+            "OPENBAO_RESOLVE_HOST must not contain '/', '?', '#', ':', or '@'".to_owned(),
+        ));
+    }
+    if raw.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(GatewayError::InvalidInput(
+            "OPENBAO_RESOLVE_HOST must not contain whitespace or control characters".to_owned(),
+        ));
+    }
+    Ok(raw.to_owned())
 }
 
 #[cfg(test)]
@@ -489,6 +535,39 @@ mod tests {
         }
         assert!(GatewayConfig::from_env().is_err());
 
+        // 4. OPENBAO_RESOLVE_HOST: unset -> None, valid -> Some, invalid -> error
+        unsafe {
+            std::env::remove_var("OPENBAO_K8S_MOUNT");
+            std::env::remove_var("OPENBAO_RESOLVE_HOST");
+        }
+        let cfg = GatewayConfig::from_env().expect("config without resolve host");
+        assert_eq!(cfg.openbao_jwt.as_ref().unwrap().openbao_resolve_host, None);
+
+        unsafe {
+            std::env::set_var("OPENBAO_RESOLVE_HOST", "  ");
+        }
+        let cfg = GatewayConfig::from_env().expect("config with empty resolve host");
+        assert_eq!(cfg.openbao_jwt.as_ref().unwrap().openbao_resolve_host, None);
+
+        unsafe {
+            std::env::set_var("OPENBAO_RESOLVE_HOST", "openbao.openbao.svc");
+        }
+        let cfg = GatewayConfig::from_env().expect("config with valid resolve host");
+        assert_eq!(
+            cfg.openbao_jwt.as_ref().unwrap().openbao_resolve_host,
+            Some("openbao.openbao.svc".to_owned())
+        );
+
+        for invalid_host in &["openbao.svc:8200", "openbao/evil", "bad host"] {
+            unsafe {
+                std::env::set_var("OPENBAO_RESOLVE_HOST", invalid_host);
+            }
+            assert!(
+                GatewayConfig::from_env().is_err(),
+                "expected OPENBAO_RESOLVE_HOST='{invalid_host}' to be rejected"
+            );
+        }
+
         // Cleanup
         unsafe {
             std::env::remove_var("HUMAN_BIND_ADDR");
@@ -497,6 +576,91 @@ mod tests {
             std::env::remove_var("OPENBAO_ADDR");
             std::env::remove_var("MEMORY_INSECURE_LOOPBACK");
             std::env::remove_var("OPENBAO_K8S_MOUNT");
+            std::env::remove_var("OPENBAO_RESOLVE_HOST");
         }
+    }
+
+    #[test]
+    fn openbao_resolve_host_validation() {
+        // Valid hostnames and IP literals
+        assert!(validate_openbao_resolve_host("openbao.openbao.svc").is_ok());
+        assert!(validate_openbao_resolve_host("127.0.0.1").is_ok());
+        assert!(validate_openbao_resolve_host("10.0.0.1").is_ok());
+        assert!(validate_openbao_resolve_host("openbao-internal").is_ok());
+
+        // Port rejected
+        assert!(validate_openbao_resolve_host("openbao.svc:8200").is_err());
+        // Path / traversal rejected
+        assert!(validate_openbao_resolve_host("openbao/evil").is_err());
+        assert!(validate_openbao_resolve_host("openbao..svc").is_err());
+        // Whitespace and control characters rejected
+        assert!(validate_openbao_resolve_host("bad host").is_err());
+        assert!(validate_openbao_resolve_host("openbao\thost").is_err());
+        assert!(validate_openbao_resolve_host("").is_err());
+        // Special characters rejected
+        assert!(validate_openbao_resolve_host("openbao?list=true").is_err());
+        assert!(validate_openbao_resolve_host("openbao#frag").is_err());
+        assert!(validate_openbao_resolve_host("user@openbao").is_err());
+    }
+
+    #[test]
+    fn openbao_http_resolve_host_must_be_loopback() {
+        let base_cfg = |addr: &str, resolve_host: Option<&str>| GatewayConfig {
+            human_bind_addr: "127.0.0.1:0".parse().unwrap(),
+            sandbox_bind_addr: "127.0.0.1:0".parse().unwrap(),
+            database_url: "postgres://localhost/test".to_owned(),
+            embed_url: "http://127.0.0.1:8081".to_owned(),
+            embed_timeout_secs: 5,
+            max_body_bytes: 1024 * 1024,
+            spiffe_allowed_sans: vec![],
+            admin_bootstrap_token: None,
+            tls_cert_file: None,
+            tls_key_file: None,
+            spiffe_ca_file: None,
+            insecure_loopback: true,
+            openbao_jwt: Some(OpenBaoJwtConfig {
+                openbao_addr: addr.to_owned(),
+                openbao_resolve_host: resolve_host.map(str::to_owned),
+                openbao_ca_file: None,
+                openbao_sa_token_file: PathBuf::from("/var/run/secrets/openbao/token"),
+                openbao_k8s_mount: "kubernetes".to_owned(),
+                openbao_k8s_role: "memory-gateway".to_owned(),
+                openbao_transit_mount: "transit".to_owned(),
+                openbao_transit_key: "memory-token".to_owned(),
+                openbao_broker_mount: "broker".to_owned(),
+                openbao_revocations_prefix: "revocations/memory".to_owned(),
+                revocation_poll_secs: 2,
+                revocation_max_stale_secs: 15,
+            }),
+        };
+
+        // http:// with non-loopback OPENBAO_RESOLVE_HOST must fail closed
+        assert!(
+            base_cfg("http://127.0.0.1:8200", Some("10.0.0.1"))
+                .validate()
+                .is_err()
+        );
+        assert!(
+            base_cfg("http://localhost:8200", Some("openbao.openbao.svc"))
+                .validate()
+                .is_err()
+        );
+
+        // http:// with loopback OPENBAO_RESOLVE_HOST is permitted
+        assert!(
+            base_cfg("http://localhost:8200", Some("127.0.0.1"))
+                .validate()
+                .is_ok()
+        );
+
+        // https:// with cluster service OPENBAO_RESOLVE_HOST is permitted
+        assert!(
+            base_cfg(
+                "https://openbao.apps.int.kauki.xyz:8200",
+                Some("openbao.openbao.svc")
+            )
+            .validate()
+            .is_ok()
+        );
     }
 }

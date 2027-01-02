@@ -1675,3 +1675,70 @@ async fn openbao_jwt_should_normalize_revocation_keys_with_trailing_slashes() ->
 
     Ok(())
 }
+
+#[tokio::test]
+async fn openbao_jwt_should_login_fetch_keys_and_verify_when_resolve_host_configured()
+-> anyhow::Result<()> {
+    let openbao = MockOpenBao::start().await?;
+    let parsed_url = url::Url::parse(&openbao.url)?;
+    let port = parsed_url.port().context("mock openbao missing port")?;
+
+    let sa_token_path = std::env::temp_dir().join(format!("amgw-sa-token-{}", Uuid::new_v4()));
+    std::fs::write(&sa_token_path, "mock-projected-sa-token-jwt")?;
+
+    struct TokenCleanup(PathBuf);
+    impl Drop for TokenCleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let _cleanup = TokenCleanup(sa_token_path.clone());
+
+    let signing_key = SigningKey::from_bytes(&[1u8; 32]);
+    let pubkey_b64 = STANDARD.encode(signing_key.verifying_key().as_bytes());
+    openbao
+        .state
+        .keys
+        .write()
+        .unwrap()
+        .insert("1".to_owned(), pubkey_b64);
+
+    let mut jwt_cfg = OpenBaoJwtConfig::new(format!("http://openbao.apps.int.kauki.xyz:{port}"));
+    jwt_cfg.openbao_resolve_host = Some("127.0.0.1".to_owned());
+    jwt_cfg.openbao_sa_token_file = sa_token_path;
+
+    // client_token = None forces verifier to log in via K8s auth endpoint
+    let verifier = OpenBaoJwtVerifier::new(jwt_cfg, None).await?;
+    let metrics = GatewayMetrics::default();
+
+    // 1. Logs in via K8s auth and fetches keys using overridden resolution
+    verifier.refresh_keys().await?;
+
+    // 2. Syncs revocations using overridden resolution
+    verifier.sync_revocations_once(&metrics).await?;
+
+    // 3. Verifies JWT against cached OpenBao keys
+    let now = Utc::now().timestamp();
+    let jwt = create_test_jwt(
+        &signing_key,
+        "v1",
+        "spiffe://kauki.xyz/runner/sandy-resolve-test",
+        "jti-resolve-host-1",
+        "untrusted",
+        "memory-sandbox",
+        json!([{"bank": "scratch", "mode": "ro"}]),
+        now,
+        now + 300,
+    );
+
+    let identity = verifier.verify_token(&jwt, &metrics).await?;
+    assert_eq!(
+        identity.principal,
+        "spiffe://kauki.xyz/runner/sandy-resolve-test"
+    );
+    assert_eq!(identity.role, "runner");
+    assert_eq!(identity.mounts.len(), 1);
+    assert_eq!(identity.mounts[0].bank, "scratch");
+
+    Ok(())
+}
